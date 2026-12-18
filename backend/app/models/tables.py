@@ -8,6 +8,7 @@ from sqlalchemy import (
     JSON,
     Boolean,
     DateTime,
+    Enum as SQLEnum,
     Float,
     ForeignKey,
     Integer,
@@ -74,6 +75,21 @@ class PortableVector(TypeDecorator):
 PortableJSON = JSON().with_variant(JSONB(), "postgresql")
 
 
+def portable_enum(enum_name: str, *values: str, length: int = 40):
+    """Maps to native PostgreSQL ENUM under asyncpg and VARCHAR under SQLite."""
+    return String(length).with_variant(
+        SQLEnum(*values, name=enum_name, create_type=False, native_enum=True),
+        "postgresql",
+    )
+
+
+WORKSPACE_ROLE_ENUM = portable_enum("workspace_role", "SUPERUSER", "CLIENT_ADMIN", "APPROVER", "USER", length=30)
+JURISDICTION_ENUM = portable_enum("jurisdiction_type", "SG-PDPA", "EU-GDPR", "GLOBAL", length=20)
+COMPLIANCE_STATUS_ENUM = portable_enum("compliance_status_type", "PASS", "FLAGGED", "BLOCKED", "ERASED", length=20)
+KB_NAMESPACE_ENUM = portable_enum("kb_namespace_type", "GLOBAL_COMPLIANCE", "CATEGORY_PLAYBOOK", "ENTITY_INDEX", length=40)
+DRAFT_STATUS_ENUM = portable_enum("draft_status_type", "PENDING_APPROVAL", "APPROVED", "REJECTED", "DISPATCHED", "FAILED", "BLOCKED", length=30)
+
+
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -115,7 +131,7 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     full_name: Mapped[str] = mapped_column(String(200), nullable=False)
     password_hash: Mapped[str] = mapped_column(Text, nullable=False)
-    role: Mapped[str] = mapped_column(String(30), default="USER", nullable=False)
+    role: Mapped[str] = mapped_column(WORKSPACE_ROLE_ENUM, default="USER", nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     last_login_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
@@ -159,7 +175,7 @@ class Category(Base):
     slug: Mapped[str] = mapped_column(String(120), nullable=False)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     description: Mapped[str] = mapped_column(Text, default="", nullable=False)
-    default_jurisdiction: Mapped[str] = mapped_column(String(20), default="GLOBAL", nullable=False)
+    default_jurisdiction: Mapped[str] = mapped_column(JURISDICTION_ENUM, default="GLOBAL", nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     created_by: Mapped[str | None] = mapped_column(
         PortableUUID(), ForeignKey("users.user_id"), nullable=True
@@ -273,7 +289,7 @@ class ExtractedRecord(Base):
     template_slug: Mapped[str] = mapped_column(String(120), nullable=False)
     country: Mapped[str] = mapped_column(String(60), nullable=False)
     region: Mapped[str] = mapped_column(String(60), nullable=False)
-    jurisdiction: Mapped[str] = mapped_column(String(20), nullable=False)
+    jurisdiction: Mapped[str] = mapped_column(JURISDICTION_ENUM, nullable=False)
     structured_data: Mapped[dict[str, Any]] = mapped_column(PortableJSON, default=dict, nullable=False)
     pii_vault_ref_id: Mapped[str | None] = mapped_column(
         PortableUUID(), ForeignKey("contacts_pii_vault.pii_vault_ref_id"), nullable=True
@@ -281,7 +297,7 @@ class ExtractedRecord(Base):
     source_connector: Mapped[str] = mapped_column(String(100), nullable=False)
     source_provenance: Mapped[str] = mapped_column(Text, default="", nullable=False)
     is_business_contact_info: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    compliance_status: Mapped[str] = mapped_column(String(20), default="PASS", nullable=False)
+    compliance_status: Mapped[str] = mapped_column(COMPLIANCE_STATUS_ENUM, default="PASS", nullable=False)
     compliance_notes: Mapped[list[str]] = mapped_column(PortableJSON, default=list, nullable=False)
     collected_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     retention_expires_at_utc: Mapped[datetime] = mapped_column(
@@ -302,7 +318,7 @@ class SuppressionEntry(Base):
     channel: Mapped[str] = mapped_column(String(30), nullable=False)
     identifier_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     reason: Mapped[str] = mapped_column(String(120), default="OPT_OUT", nullable=False)
-    jurisdiction: Mapped[str] = mapped_column(String(20), default="GLOBAL", nullable=False)
+    jurisdiction: Mapped[str] = mapped_column(JURISDICTION_ENUM, default="GLOBAL", nullable=False)
     created_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
@@ -337,10 +353,10 @@ class KBDocument(Base):
     category_id: Mapped[str | None] = mapped_column(
         PortableUUID(), ForeignKey("categories.category_id", ondelete="CASCADE"), nullable=True
     )
-    namespace: Mapped[str] = mapped_column(String(40), nullable=False)
+    namespace: Mapped[str] = mapped_column(KB_NAMESPACE_ENUM, nullable=False)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     source_uri: Mapped[str] = mapped_column(Text, default="", nullable=False)
-    jurisdiction: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    jurisdiction: Mapped[str | None] = mapped_column(JURISDICTION_ENUM, nullable=True)
     created_by: Mapped[str | None] = mapped_column(
         PortableUUID(), ForeignKey("users.user_id"), nullable=True
     )
@@ -360,7 +376,7 @@ class KBChunk(Base):
     category_id: Mapped[str | None] = mapped_column(
         PortableUUID(), ForeignKey("categories.category_id", ondelete="CASCADE"), nullable=True
     )
-    namespace: Mapped[str] = mapped_column(String(40), nullable=False)
+    namespace: Mapped[str] = mapped_column(KB_NAMESPACE_ENUM, nullable=False)
     record_id: Mapped[str | None] = mapped_column(
         PortableUUID(), ForeignKey("extracted_records.record_id", ondelete="CASCADE"), nullable=True
     )
@@ -391,10 +407,10 @@ class OutreachDraft(Base):
     body_tokenized: Mapped[str] = mapped_column(Text, nullable=False)
     linkedin_tokenized: Mapped[str] = mapped_column(Text, default="", nullable=False)
     compliance_footer: Mapped[str] = mapped_column(Text, nullable=False)
-    compliance_verdict: Mapped[str] = mapped_column(String(20), default="PASS", nullable=False)
+    compliance_verdict: Mapped[str] = mapped_column(COMPLIANCE_STATUS_ENUM, default="PASS", nullable=False)
     rag_citations: Mapped[list[dict[str, Any]]] = mapped_column(PortableJSON, default=list, nullable=False)
     fit_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
-    status: Mapped[str] = mapped_column(String(30), default="PENDING_APPROVAL", nullable=False)
+    status: Mapped[str] = mapped_column(DRAFT_STATUS_ENUM, default="PENDING_APPROVAL", nullable=False)
     created_by: Mapped[str | None] = mapped_column(
         PortableUUID(), ForeignKey("users.user_id"), nullable=True
     )
