@@ -3,6 +3,8 @@ export const API_BASE =
 
 export interface CategoryPermSummary {
   category_id: string;
+  tenant_id?: string | null;
+  tenant_name?: string | null;
   slug: string;
   name: string;
   default_jurisdiction: string;

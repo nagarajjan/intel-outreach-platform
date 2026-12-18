@@ -16,7 +16,7 @@
 | **SG Sales User** | `sales@sg-talent.local` | `USER` | `APAC SaaS Sales` only (`View`, `Discover`, `Draft`, `KB`; **no Unmask/CSV**) |
 | **SG Compliance Approver** | `approver@sg-talent.local` | `APPROVER` | `SG Tech Hiring` & `APAC SaaS Sales` (`View`, `HITL Approve`, `Unmask`) |
 | **EU Client Admin** | `admin@eu-cloud.local` | `CLIENT_ADMIN` | `EU SaaS Outbound` (`EU-GDPR`) |
-| **Platform Superuser** | `superuser@antigravity.local` | `SUPERUSER` | Global templates & compliance KB (blocked from tenant PII without break-glass) |
+| **Platform Superuser** | `superuser@antigravity.local` | `SUPERUSER` | All categories across all tenants + External API Registry (PII masked until a Break-Glass session is opened) |
 
 ### 1.2 Logging Out
 Click the **Logout** button in the top-right header bar. This:

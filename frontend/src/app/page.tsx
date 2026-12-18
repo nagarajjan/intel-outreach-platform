@@ -12,14 +12,14 @@ export default function DashboardPage() {
   const [pendingDrafts, setPendingDrafts] = useState(0);
 
   useEffect(() => {
-    if (!activeCategoryId || user?.role === "SUPERUSER") return;
+    if (!activeCategoryId) return;
     apiFetch<unknown[]>(`/records?category_id=${activeCategoryId}`)
       .then((rows) => setRecordCount(rows.length))
       .catch(() => setRecordCount(0));
     apiFetch<unknown[]>(`/outreach/drafts?category_id=${activeCategoryId}&status_filter=PENDING_APPROVAL`)
       .then((rows) => setPendingDrafts(rows.length))
       .catch(() => setPendingDrafts(0));
-  }, [activeCategoryId, user?.role]);
+  }, [activeCategoryId]);
 
   if (!user) return null;
 

@@ -16,16 +16,23 @@ class SignedMCPContext:
     signature: str
 
     @classmethod
-    def from_actor(cls, actor: ActorContext, action_flag: str = "can_view_records") -> SignedMCPContext:
+    def from_actor(
+        cls,
+        actor: ActorContext,
+        action_flag: str = "can_view_records",
+        *,
+        tenant_id_override: str | None = None,
+    ) -> SignedMCPContext:
         permitted = sorted(actor.permitted_category_ids(action_flag))
+        effective_tenant = tenant_id_override if tenant_id_override is not None else actor.tenant_id
         payload = cls._canonical(
-            tenant_id=actor.tenant_id,
+            tenant_id=effective_tenant,
             user_id=actor.user_id,
             actor_role=actor.role,
             permitted_category_ids=permitted,
         )
         return cls(
-            tenant_id=actor.tenant_id,
+            tenant_id=effective_tenant,
             user_id=actor.user_id,
             actor_role=actor.role,
             permitted_category_ids=permitted,

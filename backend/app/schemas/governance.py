@@ -9,6 +9,7 @@ JurisdictionType = Literal["SG-PDPA", "EU-GDPR", "GLOBAL"]
 
 
 class CategoryCreate(BaseModel):
+    tenant_id: str | None = None
     slug: str = Field(min_length=2, max_length=80, pattern=r"^[a-z0-9][a-z0-9-_]*$")
     name: str = Field(min_length=2, max_length=200)
     description: str = ""
@@ -34,6 +35,7 @@ class CategoryOut(BaseModel):
 
 
 class UserGroupCreate(BaseModel):
+    tenant_id: str | None = None
     name: str = Field(min_length=2, max_length=120)
     description: str = ""
 
@@ -97,6 +99,7 @@ class EntityTemplateOut(BaseModel):
 
 
 class SuppressionCreate(BaseModel):
+    tenant_id: str | None = None
     channel: Literal["email", "phone", "linkedin"]
     identifier_value: str = Field(min_length=3)
     reason: str = "OPT_OUT"

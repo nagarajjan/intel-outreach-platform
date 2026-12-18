@@ -5,6 +5,14 @@ import { useAuth } from "@/components/AuthProvider";
 import { Badge, Button, Card, CardHeader, Input, Textarea } from "@/components/ui/primitives";
 import { apiFetch } from "@/lib/api";
 
+interface TenantRow {
+  tenant_id: string;
+  slug: string;
+  name: string;
+  default_country: string;
+  default_region: string;
+}
+
 interface Category {
   category_id: string;
   slug: string;
@@ -67,6 +75,8 @@ const PERM_FLAGS = [
 
 export default function AdminPage() {
   const { user, refreshUser } = useAuth();
+  const [tenants, setTenants] = useState<TenantRow[]>([]);
+  const [targetTenantId, setTargetTenantId] = useState<string>("");
   const [categories, setCategories] = useState<Category[]>([]);
   const [groups, setGroups] = useState<Group[]>([]);
   const [users, setUsers] = useState<UserRow[]>([]);
@@ -101,19 +111,27 @@ export default function AdminPage() {
   const [apiNotes, setApiNotes] = useState("");
 
   const loadAdminData = useCallback(async () => {
-    if (!user) return;
+    if (!user || (user.role !== "CLIENT_ADMIN" && user.role !== "SUPERUSER")) return;
     try {
+      let scopedTenantId = user.tenant_id || "";
       if (user.role === "SUPERUSER") {
-        const list = await apiFetch<ExternalAPIRow[]>("/governance/external-apis");
+        const [list, tList] = await Promise.all([
+          apiFetch<ExternalAPIRow[]>("/governance/external-apis"),
+          apiFetch<TenantRow[]>("/governance/tenants"),
+        ]);
         setExtApis(list);
-        return;
+        setTenants(tList);
+        scopedTenantId = targetTenantId || tList[0]?.tenant_id || "";
+        if (!targetTenantId && scopedTenantId) {
+          setTargetTenantId(scopedTenantId);
+        }
       }
-      if (user.role !== "CLIENT_ADMIN") return;
+      const q = user.role === "SUPERUSER" && scopedTenantId ? `?tenant_id=${scopedTenantId}` : "";
       const [c, g, u, p] = await Promise.all([
-        apiFetch<Category[]>("/governance/categories"),
-        apiFetch<Group[]>("/governance/groups"),
-        apiFetch<UserRow[]>("/governance/users"),
-        apiFetch<PermRow[]>("/governance/permissions"),
+        apiFetch<Category[]>(`/governance/categories${q}`),
+        apiFetch<Group[]>(`/governance/groups${q}`),
+        apiFetch<UserRow[]>(`/governance/users${q}`),
+        apiFetch<PermRow[]>(`/governance/permissions${q}`),
       ]);
       setCategories(c);
       setGroups(g);
@@ -122,7 +140,7 @@ export default function AdminPage() {
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load admin console");
     }
-  }, [user]);
+  }, [user, targetTenantId]);
 
   useEffect(() => {
     loadAdminData();
@@ -135,6 +153,7 @@ export default function AdminPage() {
       await apiFetch("/governance/categories", {
         method: "POST",
         body: JSON.stringify({
+          tenant_id: user?.role === "SUPERUSER" ? targetTenantId || null : null,
           slug: catSlug,
           name: catName,
           default_jurisdiction: catJurisdiction,
@@ -156,7 +175,11 @@ export default function AdminPage() {
     try {
       await apiFetch("/governance/groups", {
         method: "POST",
-        body: JSON.stringify({ name: groupName, description: "Team group" }),
+        body: JSON.stringify({
+          tenant_id: user?.role === "SUPERUSER" ? targetTenantId || null : null,
+          name: groupName,
+          description: "Team group",
+        }),
       });
       setGroupName("");
       setStatusMsg("User Group created.");
@@ -277,211 +300,28 @@ export default function AdminPage() {
     }
   };
 
-  if (user?.role === "SUPERUSER") {
-    return (
-      <div className="space-y-6">
-        <div>
-          <h1 className="text-2xl font-bold text-slate-900">
-            Super Admin — External API &amp; Token Registry
-          </h1>
-          <p className="text-sm text-slate-500">
-            Select active external APIs, configure encrypted API tokens, and manage FREE/PAID monthly token quotas without restarting.
-          </p>
-        </div>
+  const openBreakGlass = async () => {
+    if (!targetTenantId) return;
+    setError("");
+    setStatusMsg("");
+    try {
+      const res = await apiFetch<{ session_id: string; expires_at_utc: string }>("/auth/break-glass", {
+        method: "POST",
+        body: JSON.stringify({
+          target_tenant_id: targetTenantId,
+          reason: "Super Admin governance & PII verification session",
+          approved_by: user?.email || "SUPERUSER",
+          duration_minutes: 30,
+        }),
+      });
+      setStatusMsg(`Break-glass PII session active until ${new Date(res.expires_at_utc).toLocaleTimeString()}.`);
+      await refreshUser();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to open break-glass session");
+    }
+  };
 
-        {error && (
-          <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-700">
-            {error}
-          </div>
-        )}
-        {statusMsg && (
-          <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2 text-sm text-emerald-800">
-            {statusMsg}
-          </div>
-        )}
-
-        <Card>
-          <CardHeader
-            title="Configured External Enrichment APIs"
-            subtitle="Click Edit on any row to select it, update its token, or switch FREE / PAID tier"
-          />
-          <div className="overflow-x-auto p-5">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 text-slate-500">
-                  <th className="py-2 pr-3">Connector</th>
-                  <th className="py-2 pr-3">Provider</th>
-                  <th className="py-2 pr-3">Tier / Monthly Limit</th>
-                  <th className="py-2 pr-3">Token</th>
-                  <th className="py-2 pr-3">Status</th>
-                  <th className="py-2">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {extApis.map((row) => (
-                  <tr key={row.config_id}>
-                    <td className="py-2.5 pr-3">
-                      <div className="font-semibold text-slate-900">{row.display_name}</div>
-                      <div className="font-mono text-[11px] text-slate-500">{row.connector}</div>
-                    </td>
-                    <td className="py-2.5 pr-3">
-                      <Badge variant="indigo">{row.provider_type.toUpperCase()}</Badge>
-                    </td>
-                    <td className="py-2.5 pr-3">
-                      <Badge variant={row.subscription_tier === "PAID" ? "green" : "amber"}>
-                        {row.subscription_tier}
-                      </Badge>{" "}
-                      <span className="ml-1 text-slate-600">
-                        {row.monthly_token_limit === 0 ? "Unlimited" : `${row.monthly_token_limit}/mo`}
-                      </span>
-                    </td>
-                    <td className="py-2.5 pr-3 font-mono text-[11px]">
-                      {row.has_api_key ? (
-                        <Badge variant="green">{row.api_key_masked}</Badge>
-                      ) : (
-                        <Badge variant="red">Not Set</Badge>
-                      )}
-                    </td>
-                    <td className="py-2.5 pr-3">
-                      <Badge variant={row.is_enabled ? "green" : "slate"}>
-                        {row.is_enabled ? "ENABLED" : "DISABLED"}
-                      </Badge>{" "}
-                      {row.is_default && <Badge variant="blue">DEFAULT</Badge>}
-                    </td>
-                    <td className="py-2.5">
-                      <Button size="sm" variant="secondary" onClick={() => selectExtApiForEdit(row)}>
-                        Edit / Set Token
-                      </Button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </Card>
-
-        <Card>
-          <CardHeader
-            title="Configure or Add External API Connector"
-            subtitle="API tokens are AES-256-GCM encrypted using the platform Master KEK and never returned in plaintext"
-          />
-          <form onSubmit={saveExternalApiConfig} className="grid grid-cols-1 gap-3 p-5 md:grid-cols-2">
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-600">Connector Slug</label>
-              <Input
-                required
-                value={apiConnector}
-                onChange={(e) => setApiConnector(e.target.value)}
-                placeholder="e.g. pdl_free_api or custom_linkedin_feed"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-600">Display Name</label>
-              <Input
-                required
-                value={apiDisplayName}
-                onChange={(e) => setApiDisplayName(e.target.value)}
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-600">Provider Type</label>
-              <select
-                value={apiProviderType}
-                onChange={(e) =>
-                  setApiProviderType(e.target.value as "pdl" | "apollo" | "hunter" | "custom")
-                }
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-              >
-                <option value="pdl">People Data Labs (PDL)</option>
-                <option value="apollo">Apollo.io</option>
-                <option value="hunter">Hunter.io</option>
-                <option value="custom">Custom REST Endpoint</option>
-              </select>
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-600">Endpoint Base URL</label>
-              <Input
-                value={apiBaseUrl}
-                onChange={(e) => setApiBaseUrl(e.target.value)}
-                placeholder="https://api.peopledatalabs.com/v5/person/enrich"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-600">
-                API Token / Key (leave blank to keep existing stored token)
-              </label>
-              <Input
-                type="password"
-                value={apiToken}
-                onChange={(e) => setApiToken(e.target.value)}
-                placeholder="Paste vendor API key/token"
-              />
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-600">Subscription Tier</label>
-                <select
-                  value={apiTier}
-                  onChange={(e) => setApiTier(e.target.value as "FREE" | "PAID")}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                >
-                  <option value="FREE">FREE (Monthly Reset Cap)</option>
-                  <option value="PAID">PAID</option>
-                </select>
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-600">
-                  Monthly Token Limit (0 = Unlimited)
-                </label>
-                <Input
-                  type="number"
-                  min={0}
-                  value={apiMonthlyLimit}
-                  onChange={(e) => setApiMonthlyLimit(Number(e.target.value))}
-                />
-              </div>
-            </div>
-            <div className="md:col-span-2">
-              <label className="mb-1 block text-xs font-medium text-slate-600">
-                Available Token Details &amp; Plan Notes
-              </label>
-              <Textarea
-                rows={2}
-                value={apiNotes}
-                onChange={(e) => setApiNotes(e.target.value)}
-                placeholder="e.g. Free tier 100 credits/mo resets on 1st UTC; upgrade to PAID when scaling."
-              />
-            </div>
-            <div className="flex items-center gap-6 md:col-span-2">
-              <label className="flex items-center gap-2 text-sm text-slate-700">
-                <input
-                  type="checkbox"
-                  checked={apiEnabled}
-                  onChange={(e) => setApiEnabled(e.target.checked)}
-                  className="h-4 w-4 accent-blue-600"
-                />
-                Enable Connector for Discovery
-              </label>
-              <label className="flex items-center gap-2 text-sm text-slate-700">
-                <input
-                  type="checkbox"
-                  checked={apiDefault}
-                  onChange={(e) => setApiDefault(e.target.checked)}
-                  className="h-4 w-4 accent-blue-600"
-                />
-                Set as Platform Default API
-              </label>
-            </div>
-            <div className="md:col-span-2">
-              <Button type="submit">Save External API Configuration</Button>
-            </div>
-          </form>
-        </Card>
-      </div>
-    );
-  }
-
-  if (user?.role !== "CLIENT_ADMIN") {
+  if (user?.role !== "CLIENT_ADMIN" && user?.role !== "SUPERUSER") {
     return (
       <Card className="p-8 text-center text-sm text-slate-500">
         Admin Governance Console requires the CLIENT_ADMIN or SUPERUSER role.
@@ -491,11 +331,37 @@ export default function AdminPage() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold text-slate-900">Admin Governance Console</h1>
-        <p className="text-sm text-slate-500">
-          Manage Categories, Custom Entity Schemas, User Groups, and the Category-Group Permission Matrix.
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-900">
+            {user.role === "SUPERUSER" ? "Super Admin & Tenant Governance Console" : "Admin Governance Console"}
+          </h1>
+          <p className="text-sm text-slate-500">
+            {user.role === "SUPERUSER"
+              ? "Manage external APIs, encrypted tokens, and govern categories, groups, permissions, and custom schemas across all tenants."
+              : "Manage Categories, Custom Entity Schemas, User Groups, and the Category-Group Permission Matrix."}
+          </p>
+        </div>
+
+        {user.role === "SUPERUSER" && tenants.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="text-xs font-semibold uppercase text-slate-500">Target Tenant:</label>
+            <select
+              value={targetTenantId}
+              onChange={(e) => setTargetTenantId(e.target.value)}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-800"
+            >
+              {tenants.map((t) => (
+                <option key={t.tenant_id} value={t.tenant_id}>
+                  {t.name} ({t.default_country})
+                </option>
+              ))}
+            </select>
+            <Button variant="secondary" size="sm" onClick={openBreakGlass}>
+              Open Break-Glass PII (30m)
+            </Button>
+          </div>
+        )}
       </div>
 
       {error && (
@@ -507,6 +373,188 @@ export default function AdminPage() {
         <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2 text-sm text-emerald-800">
           {statusMsg}
         </div>
+      )}
+
+      {user.role === "SUPERUSER" && (
+        <>
+          <Card>
+            <CardHeader
+              title="Configured External Enrichment APIs"
+              subtitle="Click Edit on any row to select it, update its token, or switch FREE / PAID tier"
+            />
+            <div className="overflow-x-auto p-5">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500">
+                    <th className="py-2 pr-3">Connector</th>
+                    <th className="py-2 pr-3">Provider</th>
+                    <th className="py-2 pr-3">Tier / Monthly Limit</th>
+                    <th className="py-2 pr-3">Token</th>
+                    <th className="py-2 pr-3">Status</th>
+                    <th className="py-2">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {extApis.map((row) => (
+                    <tr key={row.config_id}>
+                      <td className="py-2.5 pr-3">
+                        <div className="font-semibold text-slate-900">{row.display_name}</div>
+                        <div className="font-mono text-[11px] text-slate-500">{row.connector}</div>
+                      </td>
+                      <td className="py-2.5 pr-3">
+                        <Badge variant="indigo">{row.provider_type.toUpperCase()}</Badge>
+                      </td>
+                      <td className="py-2.5 pr-3">
+                        <Badge variant={row.subscription_tier === "PAID" ? "green" : "amber"}>
+                          {row.subscription_tier}
+                        </Badge>{" "}
+                        <span className="ml-1 text-slate-600">
+                          {row.monthly_token_limit === 0 ? "Unlimited" : `${row.monthly_token_limit}/mo`}
+                        </span>
+                      </td>
+                      <td className="py-2.5 pr-3 font-mono text-[11px]">
+                        {row.has_api_key ? (
+                          <Badge variant="green">{row.api_key_masked}</Badge>
+                        ) : (
+                          <Badge variant="red">Not Set</Badge>
+                        )}
+                      </td>
+                      <td className="py-2.5 pr-3">
+                        <Badge variant={row.is_enabled ? "green" : "slate"}>
+                          {row.is_enabled ? "ENABLED" : "DISABLED"}
+                        </Badge>{" "}
+                        {row.is_default && <Badge variant="blue">DEFAULT</Badge>}
+                      </td>
+                      <td className="py-2.5">
+                        <Button size="sm" variant="secondary" onClick={() => selectExtApiForEdit(row)}>
+                          Edit / Set Token
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+
+          <Card>
+            <CardHeader
+              title="Configure or Add External API Connector"
+              subtitle="API tokens are AES-256-GCM encrypted using the platform Master KEK and never returned in plaintext"
+            />
+            <form onSubmit={saveExternalApiConfig} className="grid grid-cols-1 gap-3 p-5 md:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">Connector Slug</label>
+                <Input
+                  required
+                  value={apiConnector}
+                  onChange={(e) => setApiConnector(e.target.value)}
+                  placeholder="e.g. pdl_free_api or custom_linkedin_feed"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">Display Name</label>
+                <Input
+                  required
+                  value={apiDisplayName}
+                  onChange={(e) => setApiDisplayName(e.target.value)}
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">Provider Type</label>
+                <select
+                  value={apiProviderType}
+                  onChange={(e) =>
+                    setApiProviderType(e.target.value as "pdl" | "apollo" | "hunter" | "custom")
+                  }
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                >
+                  <option value="pdl">People Data Labs (PDL)</option>
+                  <option value="apollo">Apollo.io</option>
+                  <option value="hunter">Hunter.io</option>
+                  <option value="custom">Custom REST Endpoint</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">Endpoint Base URL</label>
+                <Input
+                  value={apiBaseUrl}
+                  onChange={(e) => setApiBaseUrl(e.target.value)}
+                  placeholder="https://api.peopledatalabs.com/v5/person/enrich"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  API Token / Key (leave blank to keep existing stored token)
+                </label>
+                <Input
+                  type="password"
+                  value={apiToken}
+                  onChange={(e) => setApiToken(e.target.value)}
+                  placeholder="Paste vendor API key/token"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-600">Subscription Tier</label>
+                  <select
+                    value={apiTier}
+                    onChange={(e) => setApiTier(e.target.value as "FREE" | "PAID")}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  >
+                    <option value="FREE">FREE (Monthly Reset Cap)</option>
+                    <option value="PAID">PAID</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-600">
+                    Monthly Token Limit (0 = Unlimited)
+                  </label>
+                  <Input
+                    type="number"
+                    min={0}
+                    value={apiMonthlyLimit}
+                    onChange={(e) => setApiMonthlyLimit(Number(e.target.value))}
+                  />
+                </div>
+              </div>
+              <div className="md:col-span-2">
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  Available Token Details &amp; Plan Notes
+                </label>
+                <Textarea
+                  rows={2}
+                  value={apiNotes}
+                  onChange={(e) => setApiNotes(e.target.value)}
+                  placeholder="e.g. Free tier 100 credits/mo resets on 1st UTC; upgrade to PAID when scaling."
+                />
+              </div>
+              <div className="flex items-center gap-6 md:col-span-2">
+                <label className="flex items-center gap-2 text-sm text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={apiEnabled}
+                    onChange={(e) => setApiEnabled(e.target.checked)}
+                    className="h-4 w-4 accent-blue-600"
+                  />
+                  Enable Connector for Discovery
+                </label>
+                <label className="flex items-center gap-2 text-sm text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={apiDefault}
+                    onChange={(e) => setApiDefault(e.target.checked)}
+                    className="h-4 w-4 accent-blue-600"
+                  />
+                  Set as Platform Default API
+                </label>
+              </div>
+              <div className="md:col-span-2">
+                <Button type="submit">Save External API Configuration</Button>
+              </div>
+            </form>
+          </Card>
+        </>
       )}
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">

@@ -24,7 +24,7 @@ The platform automates B2B intelligence discovery, structured schema extraction,
 
 | Role | Scope & Functional Authority |
 | :--- | :--- |
-| **`SUPERUSER`** | Manages global built-in templates, global regulatory KB (`GLOBAL_COMPLIANCE`), and tenant metadata. **Blocked** from viewing/unmasking tenant PII unless a time-limited, reason-logged `BreakGlassSession` is active. |
+| **`SUPERUSER`** | Full operational & governance access across all tenants and categories (Categories, Groups, Permission Matrix, External APIs, Discovery, Hybrid RAG, Campaigns, HITL Approvals, Audit). **Tenant PII remains masked** and unmasking is blocked unless a time-limited, reason-logged `BreakGlassSession` is active. |
 | **`CLIENT_ADMIN`** | Full governance within own `tenant_id`: creates/updates Categories, custom Entity Templates, User Groups, User Group Memberships, Category×Group Permission Matrix, Suppression/DNC lists, GDPR LIA records, and audit log verification. |
 | **`APPROVER`** | Group-scoped HITL reviewer. Can view drafts and approve/reject/dispatch outreach **only** in categories where their group holds `can_approve_outreach`. |
 | **`USER`** | Group-scoped operator. Can view records, run discovery, manage category KB, or generate drafts **only** in categories where their group holds the corresponding flag. |

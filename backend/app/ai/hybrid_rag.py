@@ -148,15 +148,16 @@ async def hybrid_search(
     if include_global_compliance:
         filters.append(KBChunk.namespace == "GLOBAL_COMPLIANCE")
 
-    if tenant_id and permitted_category_ids:
+    if permitted_category_ids:
         allowed_ns = ["CATEGORY_PLAYBOOK"]
         if include_entity_index:
             allowed_ns.append("ENTITY_INDEX")
-        filters.append(
-            (KBChunk.tenant_id == tenant_id)
-            & (KBChunk.category_id.in_(permitted_category_ids))
-            & (KBChunk.namespace.in_(allowed_ns))
+        cat_cond = (KBChunk.category_id.in_(permitted_category_ids)) & (
+            KBChunk.namespace.in_(allowed_ns)
         )
+        if tenant_id:
+            cat_cond = (KBChunk.tenant_id == tenant_id) & cat_cond
+        filters.append(cat_cond)
 
     if not filters:
         return []

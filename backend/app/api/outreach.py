@@ -87,7 +87,9 @@ async def run_campaign(
     if payload.inline_records:
         await enforce_category_permission(db, actor, payload.category_id, "can_run_discovery")
 
-    mcp_ctx = SignedMCPContext.from_actor(actor, "can_draft_outreach")
+    mcp_ctx = SignedMCPContext.from_actor(
+        actor, "can_draft_outreach", tenant_id_override=perm.tenant_id
+    )
     actor_perm_dict = {
         "can_view_records": perm.can_view_records,
         "can_run_discovery": perm.can_run_discovery,
@@ -142,10 +144,9 @@ async def list_drafts(
         if not scoped_ids:
             return []
 
-    stmt = select(OutreachDraft).where(
-        OutreachDraft.tenant_id == actor.tenant_id,
-        OutreachDraft.category_id.in_(scoped_ids),
-    )
+    stmt = select(OutreachDraft).where(OutreachDraft.category_id.in_(scoped_ids))
+    if actor.role != "SUPERUSER":
+        stmt = stmt.where(OutreachDraft.tenant_id == actor.tenant_id)
     if status_filter:
         stmt = stmt.where(OutreachDraft.status == status_filter)
     rows = (await db.execute(stmt.order_by(OutreachDraft.created_at_utc.desc()))).scalars().all()
@@ -230,7 +231,9 @@ async def decide_draft(
     )
 
     if payload.dispatch_immediately:
-        mcp_ctx = SignedMCPContext.from_actor(actor, "can_approve_outreach")
+        mcp_ctx = SignedMCPContext.from_actor(
+            actor, "can_approve_outreach", tenant_id_override=draft.tenant_id
+        )
         try:
             await OutreachDispatcherMCP.dispatch(
                 db, mcp_ctx, draft=draft, approval_token=approval_token

@@ -42,7 +42,7 @@ interface AvailableExternalAPI {
 }
 
 export default function ExplorerPage() {
-  const { activeCategoryId, activeCategoryPerm } = useAuth();
+  const { user, activeCategoryId, activeCategoryPerm, refreshUser } = useAuth();
   const [templates, setTemplates] = useState<EntityTemplate[]>([]);
   const [selectedSlug, setSelectedSlug] = useState<string>("job_offerings");
   const [records, setRecords] = useState<ExtractedRecord[]>([]);
@@ -158,6 +158,26 @@ export default function ExplorerPage() {
     }
   };
 
+  const handleBreakGlass = async () => {
+    const targetTenant = activeCategoryPerm?.tenant_id;
+    if (!targetTenant) return;
+    setError("");
+    try {
+      await apiFetch("/auth/break-glass", {
+        method: "POST",
+        body: JSON.stringify({
+          target_tenant_id: targetTenant,
+          reason: "Superuser operational PII inspection from Entity Explorer",
+          approved_by: user?.email || "SUPERUSER",
+          duration_minutes: 15,
+        }),
+      });
+      await refreshUser();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Break-glass activation failed");
+    }
+  };
+
   const handleCsvExport = () => {
     const token = getStoredToken();
     fetch(`${API_BASE}/records/export/csv?category_id=${activeCategoryId}`, {
@@ -183,7 +203,14 @@ export default function ExplorerPage() {
             <code>can_unmask_pii</code> and creates an immutable audit log.
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          {user?.role === "SUPERUSER" &&
+            activeCategoryPerm?.tenant_id &&
+            !activeCategoryPerm.can_unmask_pii && (
+              <Button variant="secondary" onClick={handleBreakGlass}>
+                <Eye className="h-4 w-4" /> Open Break-Glass PII Session (15m)
+              </Button>
+            )}
           {activeCategoryPerm?.can_export_csv && (
             <Button variant="secondary" onClick={handleCsvExport}>
               <Download className="h-4 w-4" /> Export Masked CSV

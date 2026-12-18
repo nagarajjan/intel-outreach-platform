@@ -36,8 +36,10 @@ async def upload_kb_document(
     else:
         if not payload.category_id:
             raise HTTPException(status_code=400, detail="category_id is required for CATEGORY_PLAYBOOK.")
-        await enforce_category_permission(db, actor, payload.category_id, "can_manage_category_kb")
-        tenant_scope = actor.tenant_id
+        perm = await enforce_category_permission(
+            db, actor, payload.category_id, "can_manage_category_kb"
+        )
+        tenant_scope = perm.tenant_id or actor.tenant_id
         cat_scope = payload.category_id
 
     doc, chunk_count = await ingest_kb_document(
@@ -90,12 +92,13 @@ async def list_kb_documents(
         permitted = actor.permitted_category_ids("can_view_records")
 
     filters = [KBDocument.namespace == "GLOBAL_COMPLIANCE"]
-    if actor.tenant_id and permitted:
-        filters.append(
-            (KBDocument.tenant_id == actor.tenant_id)
-            & (KBDocument.category_id.in_(permitted))
-            & (KBDocument.namespace == "CATEGORY_PLAYBOOK")
+    if permitted:
+        cat_filter = (KBDocument.category_id.in_(permitted)) & (
+            KBDocument.namespace == "CATEGORY_PLAYBOOK"
         )
+        if actor.tenant_id:
+            cat_filter = (KBDocument.tenant_id == actor.tenant_id) & cat_filter
+        filters.append(cat_filter)
     docs = (await db.execute(select(KBDocument).where(or_(*filters)))).scalars().all()
     out: list[KBDocumentOut] = []
     for d in docs:
@@ -124,10 +127,14 @@ async def search_hybrid_rag(
     actor: ActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db),
 ) -> HybridSearchResponse:
+    tenant_override = None
     if payload.category_id is not None:
-        await enforce_category_permission(db, actor, payload.category_id, "can_view_records")
+        perm = await enforce_category_permission(db, actor, payload.category_id, "can_view_records")
+        tenant_override = perm.tenant_id
 
-    mcp_ctx = SignedMCPContext.from_actor(actor, "can_view_records")
+    mcp_ctx = SignedMCPContext.from_actor(
+        actor, "can_view_records", tenant_id_override=tenant_override
+    )
     res = await RagRetrieverMCP.search(
         db,
         mcp_ctx,

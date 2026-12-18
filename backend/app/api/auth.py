@@ -35,6 +35,8 @@ async def _build_user_profile(db: AsyncSession, actor: ActorContext) -> UserProf
     permitted = [
         CategoryPermissionSummary(
             category_id=p.category_id,
+            tenant_id=p.tenant_id,
+            tenant_name=p.tenant_name,
             slug=p.slug,
             name=p.name,
             default_jurisdiction=p.default_jurisdiction,

@@ -81,19 +81,22 @@ async def run_discovery_batch(
     actor: ActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db),
 ) -> list[ExtractedRecordOut]:
-    await enforce_category_permission(db, actor, payload.category_id, "can_run_discovery")
+    perm = await enforce_category_permission(db, actor, payload.category_id, "can_run_discovery")
     template = (
         await db.execute(
             select(EntityTemplate).where(
                 EntityTemplate.slug == payload.template_slug,
-                (EntityTemplate.tenant_id == actor.tenant_id) | (EntityTemplate.tenant_id.is_(None)),
+                (EntityTemplate.tenant_id == (perm.tenant_id or actor.tenant_id))
+                | (EntityTemplate.tenant_id.is_(None)),
             )
         )
     ).scalars().first()
     if template is None:
         raise HTTPException(status_code=404, detail=f"Template '{payload.template_slug}' not found.")
 
-    mcp_ctx = SignedMCPContext.from_actor(actor, "can_run_discovery")
+    mcp_ctx = SignedMCPContext.from_actor(
+        actor, "can_run_discovery", tenant_id_override=perm.tenant_id
+    )
     try:
         ingested = await LeadIngestionMCP.ingest_batch(
             mcp_ctx,
@@ -165,10 +168,9 @@ async def list_records(
         if not scoped_ids:
             return []
 
-    stmt = select(ExtractedRecord).where(
-        ExtractedRecord.tenant_id == actor.tenant_id,
-        ExtractedRecord.category_id.in_(scoped_ids),
-    )
+    stmt = select(ExtractedRecord).where(ExtractedRecord.category_id.in_(scoped_ids))
+    if actor.role != "SUPERUSER":
+        stmt = stmt.where(ExtractedRecord.tenant_id == actor.tenant_id)
     if template_slug:
         stmt = stmt.where(ExtractedRecord.template_slug == template_slug)
     rows = (await db.execute(stmt.order_by(ExtractedRecord.collected_at_utc.desc()))).scalars().all()
@@ -265,15 +267,11 @@ async def export_category_csv(
     actor: ActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    await enforce_category_permission(db, actor, category_id, "can_export_csv")
-    rows = (
-        await db.execute(
-            select(ExtractedRecord).where(
-                ExtractedRecord.tenant_id == actor.tenant_id,
-                ExtractedRecord.category_id == category_id,
-            )
-        )
-    ).scalars().all()
+    perm = await enforce_category_permission(db, actor, category_id, "can_export_csv")
+    stmt = select(ExtractedRecord).where(ExtractedRecord.category_id == category_id)
+    if actor.role != "SUPERUSER":
+        stmt = stmt.where(ExtractedRecord.tenant_id == actor.tenant_id)
+    rows = (await db.execute(stmt)).scalars().all()
 
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -286,7 +284,7 @@ async def export_category_csv(
         action="CATEGORY_RECORDS_EXPORTED_CSV",
         actor_user_id=actor.user_id,
         actor_role=actor.role,
-        tenant_id=actor.tenant_id,
+        tenant_id=perm.tenant_id or actor.tenant_id,
         category_id=category_id,
         metadata={"row_count": len(rows)},
         client_ip=actor.client_ip,

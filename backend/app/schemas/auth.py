@@ -15,6 +15,8 @@ class LoginRequest(BaseModel):
 
 class CategoryPermissionSummary(BaseModel):
     category_id: str
+    tenant_id: str | None = None
+    tenant_name: str | None = None
     slug: str
     name: str
     default_jurisdiction: str

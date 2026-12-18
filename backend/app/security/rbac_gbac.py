@@ -14,6 +14,7 @@ from app.models.tables import (
     Category,
     CategoryGroupPermission,
     RevokedToken,
+    Tenant,
     User,
     UserGroup,
     UserGroupMember,
@@ -41,6 +42,8 @@ class CategoryPerm:
     slug: str
     name: str
     default_jurisdiction: str
+    tenant_id: str | None = None
+    tenant_name: str | None = None
     can_view_records: bool = False
     can_run_discovery: bool = False
     can_draft_outreach: bool = False
@@ -193,6 +196,41 @@ async def get_current_actor(
             bypass_rls=(user.role == "CLIENT_ADMIN"),
         )
     elif user.role == "SUPERUSER":
+        categories = (
+            await db.execute(select(Category).where(Category.is_active == True))  # noqa: E712
+        ).scalars().all()
+        tenants = {
+            t.tenant_id: t.name
+            for t in (await db.execute(select(Tenant))).scalars().all()
+        }
+        now = datetime.now(timezone.utc)
+        bg_tenant_ids = set(
+            (
+                await db.execute(
+                    select(BreakGlassSession.target_tenant_id).where(
+                        BreakGlassSession.superuser_id == user.user_id,
+                        BreakGlassSession.expires_at_utc > now,
+                    )
+                )
+            ).scalars().all()
+        )
+        for cat in categories:
+            actor.category_perms[cat.category_id] = CategoryPerm(
+                category_id=cat.category_id,
+                tenant_id=cat.tenant_id,
+                tenant_name=tenants.get(cat.tenant_id),
+                slug=cat.slug,
+                name=cat.name,
+                default_jurisdiction=cat.default_jurisdiction,
+                can_view_records=True,
+                can_run_discovery=True,
+                can_draft_outreach=True,
+                can_approve_outreach=True,
+                can_unmask_pii=(cat.tenant_id in bg_tenant_ids),
+                can_manage_category_kb=True,
+                can_export_csv=True,
+                can_delete_records=True,
+            )
         await apply_rls_context(db, bypass_rls=True)
 
     return actor
@@ -210,26 +248,26 @@ async def enforce_category_permission(
     Verifies tenant + category permission. On unauthorized category access,
     logs a security audit event and raises 403 Forbidden.
     """
-    if actor.role == "SUPERUSER":
-        await record_audit_event(
-            db,
-            action="SECURITY_SUPERUSER_TENANT_SCOPE_DENIED",
-            actor_user_id=actor.user_id,
-            actor_role=actor.role,
-            category_id=category_id,
-            resource_id=resource_id,
-            metadata={"attempted_flag": action_flag},
-            client_ip=actor.client_ip,
-        )
-        await db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Superuser cannot directly access tenant category records without break-glass.",
-        )
-
     cat = (
         await db.execute(select(Category).where(Category.category_id == category_id))
     ).scalar_one_or_none()
+
+    if actor.role == "SUPERUSER":
+        if cat is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category not found.")
+        if action_flag == "can_unmask_pii":
+            await enforce_unmask_eligibility(
+                db, actor, category_id, cat.tenant_id, resource_id=resource_id
+            )
+        return actor.category_perms.get(category_id) or CategoryPerm(
+            category_id=cat.category_id,
+            tenant_id=cat.tenant_id,
+            slug=cat.slug,
+            name=cat.name,
+            default_jurisdiction=cat.default_jurisdiction,
+            **{flag: (flag != "can_unmask_pii") for flag in PERMISSION_FLAGS},
+        )
+
     if cat is None or cat.tenant_id != actor.tenant_id:
         await record_audit_event(
             db,

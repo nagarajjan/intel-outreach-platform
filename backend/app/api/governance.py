@@ -69,14 +69,30 @@ async def list_tenants(
     ]
 
 
+async def _resolve_target_tenant(
+    db: AsyncSession, actor: ActorContext, requested_tenant_id: str | None
+) -> str:
+    if actor.role != "SUPERUSER":
+        return actor.tenant_id or ""
+    if requested_tenant_id:
+        return requested_tenant_id
+    first_tenant = (await db.execute(select(Tenant.tenant_id).limit(1))).scalar_one_or_none()
+    if not first_tenant:
+        raise HTTPException(status_code=400, detail="No tenant exists yet.")
+    return first_tenant
+
+
 @router.get("/users")
 async def list_tenant_users(
+    tenant_id: str | None = None,
     actor: ActorContext = Depends(require_roles("CLIENT_ADMIN", "SUPERUSER")),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict]:
     stmt = select(User)
     if actor.role != "SUPERUSER":
         stmt = stmt.where(User.tenant_id == actor.tenant_id)
+    elif tenant_id:
+        stmt = stmt.where(User.tenant_id == tenant_id)
     users = (await db.execute(stmt)).scalars().all()
     return [
         {
@@ -96,11 +112,15 @@ async def list_tenant_users(
 # ----------------------------------------------------------------------------
 @router.get("/categories", response_model=list[CategoryOut])
 async def list_categories(
+    tenant_id: str | None = None,
     actor: ActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db),
 ) -> list[CategoryOut]:
     if actor.role == "SUPERUSER":
-        rows = (await db.execute(select(Category))).scalars().all()
+        stmt = select(Category)
+        if tenant_id:
+            stmt = stmt.where(Category.tenant_id == tenant_id)
+        rows = (await db.execute(stmt)).scalars().all()
     elif actor.role == "CLIENT_ADMIN":
         rows = (
             await db.execute(select(Category).where(Category.tenant_id == actor.tenant_id))
@@ -135,11 +155,12 @@ async def list_categories(
 @router.post("/categories", response_model=CategoryOut, status_code=status.HTTP_201_CREATED)
 async def create_category(
     payload: CategoryCreate,
-    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN")),
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN", "SUPERUSER")),
     db: AsyncSession = Depends(get_db),
 ) -> CategoryOut:
+    target_tenant = await _resolve_target_tenant(db, actor, payload.tenant_id)
     cat = Category(
-        tenant_id=actor.tenant_id or "",
+        tenant_id=target_tenant,
         slug=payload.slug,
         name=payload.name,
         description=payload.description,
@@ -153,7 +174,7 @@ async def create_category(
         action="CATEGORY_CREATED",
         actor_user_id=actor.user_id,
         actor_role=actor.role,
-        tenant_id=actor.tenant_id,
+        tenant_id=target_tenant,
         category_id=cat.category_id,
         jurisdiction=cat.default_jurisdiction,
         resource_id=cat.category_id,
@@ -177,16 +198,13 @@ async def create_category(
 async def update_category(
     category_id: str,
     payload: CategoryUpdate,
-    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN")),
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN", "SUPERUSER")),
     db: AsyncSession = Depends(get_db),
 ) -> CategoryOut:
-    cat = (
-        await db.execute(
-            select(Category).where(
-                Category.category_id == category_id, Category.tenant_id == actor.tenant_id
-            )
-        )
-    ).scalar_one_or_none()
+    stmt = select(Category).where(Category.category_id == category_id)
+    if actor.role != "SUPERUSER":
+        stmt = stmt.where(Category.tenant_id == actor.tenant_id)
+    cat = (await db.execute(stmt)).scalar_one_or_none()
     if cat is None:
         raise HTTPException(status_code=404, detail="Category not found in your tenant.")
     for field_name in ("name", "description", "default_jurisdiction", "is_active"):
@@ -198,7 +216,7 @@ async def update_category(
         action="CATEGORY_UPDATED",
         actor_user_id=actor.user_id,
         actor_role=actor.role,
-        tenant_id=actor.tenant_id,
+        tenant_id=cat.tenant_id,
         category_id=cat.category_id,
         resource_id=cat.category_id,
         metadata=payload.model_dump(exclude_none=True),
@@ -222,12 +240,16 @@ async def update_category(
 # ----------------------------------------------------------------------------
 @router.get("/groups", response_model=list[UserGroupOut])
 async def list_groups(
-    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN")),
+    tenant_id: str | None = None,
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN", "SUPERUSER")),
     db: AsyncSession = Depends(get_db),
 ) -> list[UserGroupOut]:
-    groups = (
-        await db.execute(select(UserGroup).where(UserGroup.tenant_id == actor.tenant_id))
-    ).scalars().all()
+    stmt = select(UserGroup)
+    if actor.role != "SUPERUSER":
+        stmt = stmt.where(UserGroup.tenant_id == actor.tenant_id)
+    elif tenant_id:
+        stmt = stmt.where(UserGroup.tenant_id == tenant_id)
+    groups = (await db.execute(stmt)).scalars().all()
     out: list[UserGroupOut] = []
     for g in groups:
         members = (
@@ -251,11 +273,12 @@ async def list_groups(
 @router.post("/groups", response_model=UserGroupOut, status_code=status.HTTP_201_CREATED)
 async def create_group(
     payload: UserGroupCreate,
-    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN")),
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN", "SUPERUSER")),
     db: AsyncSession = Depends(get_db),
 ) -> UserGroupOut:
+    target_tenant = await _resolve_target_tenant(db, actor, payload.tenant_id)
     grp = UserGroup(
-        tenant_id=actor.tenant_id or "",
+        tenant_id=target_tenant,
         name=payload.name,
         description=payload.description,
     )
@@ -266,7 +289,7 @@ async def create_group(
         action="USER_GROUP_CREATED",
         actor_user_id=actor.user_id,
         actor_role=actor.role,
-        tenant_id=actor.tenant_id,
+        tenant_id=target_tenant,
         group_id=grp.group_id,
         resource_id=grp.group_id,
         metadata={"name": grp.name},
@@ -287,21 +310,19 @@ async def create_group(
 async def add_group_member(
     group_id: str,
     payload: GroupMembershipUpdate,
-    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN")),
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN", "SUPERUSER")),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     grp = (
-        await db.execute(
-            select(UserGroup).where(UserGroup.group_id == group_id, UserGroup.tenant_id == actor.tenant_id)
-        )
+        await db.execute(select(UserGroup).where(UserGroup.group_id == group_id))
     ).scalar_one_or_none()
     user = (
-        await db.execute(
-            select(User).where(User.user_id == payload.user_id, User.tenant_id == actor.tenant_id)
-        )
+        await db.execute(select(User).where(User.user_id == payload.user_id))
     ).scalar_one_or_none()
-    if grp is None or user is None:
+    if grp is None or user is None or grp.tenant_id != user.tenant_id:
         raise HTTPException(status_code=404, detail="Group or user not found in tenant.")
+    if actor.role != "SUPERUSER" and grp.tenant_id != actor.tenant_id:
+        raise HTTPException(status_code=403, detail="Cross-tenant group access denied.")
 
     existing = (
         await db.execute(
@@ -323,7 +344,7 @@ async def add_group_member(
         action="USER_GROUP_MEMBER_ADDED",
         actor_user_id=actor.user_id,
         actor_role=actor.role,
-        tenant_id=actor.tenant_id,
+        tenant_id=grp.tenant_id,
         group_id=group_id,
         resource_id=payload.user_id,
         client_ip=actor.client_ip,
@@ -336,9 +357,14 @@ async def add_group_member(
 async def remove_group_member(
     group_id: str,
     user_id: str,
-    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN")),
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN", "SUPERUSER")),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
+    grp = (
+        await db.execute(select(UserGroup).where(UserGroup.group_id == group_id))
+    ).scalar_one_or_none()
+    if grp is None or (actor.role != "SUPERUSER" and grp.tenant_id != actor.tenant_id):
+        raise HTTPException(status_code=404, detail="Group not found in tenant.")
     row = (
         await db.execute(
             select(UserGroupMember).where(
@@ -353,7 +379,7 @@ async def remove_group_member(
         action="USER_GROUP_MEMBER_REMOVED",
         actor_user_id=actor.user_id,
         actor_role=actor.role,
-        tenant_id=actor.tenant_id,
+        tenant_id=grp.tenant_id,
         group_id=group_id,
         resource_id=user_id,
         client_ip=actor.client_ip,
@@ -367,16 +393,16 @@ async def remove_group_member(
 # ----------------------------------------------------------------------------
 @router.get("/permissions", response_model=list[CategoryGroupPermissionOut])
 async def list_permissions(
-    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN")),
+    tenant_id: str | None = None,
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN", "SUPERUSER")),
     db: AsyncSession = Depends(get_db),
 ) -> list[CategoryGroupPermissionOut]:
-    rows = (
-        await db.execute(
-            select(CategoryGroupPermission).where(
-                CategoryGroupPermission.tenant_id == actor.tenant_id
-            )
-        )
-    ).scalars().all()
+    stmt = select(CategoryGroupPermission)
+    if actor.role != "SUPERUSER":
+        stmt = stmt.where(CategoryGroupPermission.tenant_id == actor.tenant_id)
+    elif tenant_id:
+        stmt = stmt.where(CategoryGroupPermission.tenant_id == tenant_id)
+    rows = (await db.execute(stmt)).scalars().all()
     return [
         CategoryGroupPermissionOut(
             id=r.id,
@@ -400,24 +426,18 @@ async def list_permissions(
 @router.put("/permissions", response_model=CategoryGroupPermissionOut)
 async def upsert_permission(
     payload: CategoryGroupPermissionUpsert,
-    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN")),
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN", "SUPERUSER")),
     db: AsyncSession = Depends(get_db),
 ) -> CategoryGroupPermissionOut:
     cat = (
-        await db.execute(
-            select(Category).where(
-                Category.category_id == payload.category_id, Category.tenant_id == actor.tenant_id
-            )
-        )
+        await db.execute(select(Category).where(Category.category_id == payload.category_id))
     ).scalar_one_or_none()
     grp = (
-        await db.execute(
-            select(UserGroup).where(
-                UserGroup.group_id == payload.group_id, UserGroup.tenant_id == actor.tenant_id
-            )
-        )
+        await db.execute(select(UserGroup).where(UserGroup.group_id == payload.group_id))
     ).scalar_one_or_none()
-    if cat is None or grp is None:
+    if cat is None or grp is None or cat.tenant_id != grp.tenant_id:
+        raise HTTPException(status_code=404, detail="Category or Group not found in the same tenant.")
+    if actor.role != "SUPERUSER" and cat.tenant_id != actor.tenant_id:
         raise HTTPException(status_code=404, detail="Category or Group not found in your tenant.")
 
     existing = (
@@ -432,7 +452,7 @@ async def upsert_permission(
     now = datetime.now(timezone.utc)
     if existing is None:
         existing = CategoryGroupPermission(
-            tenant_id=actor.tenant_id or "",
+            tenant_id=cat.tenant_id,
             category_id=payload.category_id,
             group_id=payload.group_id,
         )
@@ -457,7 +477,7 @@ async def upsert_permission(
         action="CATEGORY_GROUP_PERMISSION_MUTATED",
         actor_user_id=actor.user_id,
         actor_role=actor.role,
-        tenant_id=actor.tenant_id,
+        tenant_id=cat.tenant_id,
         category_id=payload.category_id,
         group_id=payload.group_id,
         resource_id=existing.id,
@@ -577,14 +597,16 @@ async def create_template(
 # ----------------------------------------------------------------------------
 @router.get("/suppression", response_model=list[SuppressionOut])
 async def list_suppression(
-    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN", "APPROVER")),
+    tenant_id: str | None = None,
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN", "APPROVER", "SUPERUSER")),
     db: AsyncSession = Depends(get_db),
 ) -> list[SuppressionOut]:
-    rows = (
-        await db.execute(
-            select(SuppressionEntry).where(SuppressionEntry.tenant_id == actor.tenant_id)
-        )
-    ).scalars().all()
+    stmt = select(SuppressionEntry)
+    if actor.role != "SUPERUSER":
+        stmt = stmt.where(SuppressionEntry.tenant_id == actor.tenant_id)
+    elif tenant_id:
+        stmt = stmt.where(SuppressionEntry.tenant_id == tenant_id)
+    rows = (await db.execute(stmt)).scalars().all()
     return [
         SuppressionOut(
             suppression_id=s.suppression_id,
@@ -601,12 +623,13 @@ async def list_suppression(
 @router.post("/suppression", response_model=SuppressionOut, status_code=status.HTTP_201_CREATED)
 async def add_suppression(
     payload: SuppressionCreate,
-    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN")),
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN", "SUPERUSER")),
     db: AsyncSession = Depends(get_db),
 ) -> SuppressionOut:
+    target_tenant = await _resolve_target_tenant(db, actor, payload.tenant_id)
     id_hash = hash_identifier(payload.identifier_value)
     entry = SuppressionEntry(
-        tenant_id=actor.tenant_id or "",
+        tenant_id=target_tenant,
         channel=payload.channel,
         identifier_hash=id_hash,
         reason=payload.reason,
@@ -619,7 +642,7 @@ async def add_suppression(
         action="SUPPRESSION_ENTRY_ADDED",
         actor_user_id=actor.user_id,
         actor_role=actor.role,
-        tenant_id=actor.tenant_id,
+        tenant_id=target_tenant,
         jurisdiction=payload.jurisdiction,
         resource_id=entry.suppression_id,
         metadata={"channel": payload.channel, "reason": payload.reason},
@@ -644,14 +667,10 @@ async def list_lia(
     permitted = actor.permitted_category_ids("can_view_records")
     if not permitted:
         return []
-    rows = (
-        await db.execute(
-            select(LIAAssessment).where(
-                LIAAssessment.tenant_id == actor.tenant_id,
-                LIAAssessment.category_id.in_(permitted),
-            )
-        )
-    ).scalars().all()
+    stmt = select(LIAAssessment).where(LIAAssessment.category_id.in_(permitted))
+    if actor.role != "SUPERUSER":
+        stmt = stmt.where(LIAAssessment.tenant_id == actor.tenant_id)
+    rows = (await db.execute(stmt)).scalars().all()
     return [
         LIAOut(
             lia_id=r.lia_id,
@@ -671,11 +690,16 @@ async def list_lia(
 @router.post("/lia", response_model=LIAOut, status_code=status.HTTP_201_CREATED)
 async def create_lia(
     payload: LIACreate,
-    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN")),
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN", "SUPERUSER")),
     db: AsyncSession = Depends(get_db),
 ) -> LIAOut:
+    cat = (
+        await db.execute(select(Category).where(Category.category_id == payload.category_id))
+    ).scalar_one_or_none()
+    if cat is None or (actor.role != "SUPERUSER" and cat.tenant_id != actor.tenant_id):
+        raise HTTPException(status_code=404, detail="Category not found in tenant.")
     lia = LIAAssessment(
-        tenant_id=actor.tenant_id or "",
+        tenant_id=cat.tenant_id,
         category_id=payload.category_id,
         purpose=payload.purpose,
         necessity_summary=payload.necessity_summary,
@@ -690,7 +714,7 @@ async def create_lia(
         action="GDPR_LIA_LOGGED",
         actor_user_id=actor.user_id,
         actor_role=actor.role,
-        tenant_id=actor.tenant_id,
+        tenant_id=cat.tenant_id,
         category_id=payload.category_id,
         jurisdiction="EU-GDPR",
         resource_id=lia.lia_id,
@@ -716,12 +740,12 @@ async def create_lia(
 # ----------------------------------------------------------------------------
 @router.get("/enrichment-quotas")
 async def get_enrichment_quotas(
+    tenant_id: str | None = None,
     actor: ActorContext = Depends(get_current_actor),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict]:
-    if not actor.tenant_id:
-        return []
-    quotas = await list_tenant_quotas(db, tenant_id=actor.tenant_id)
+    target_tenant = await _resolve_target_tenant(db, actor, tenant_id)
+    quotas = await list_tenant_quotas(db, tenant_id=target_tenant)
     await db.commit()
     return quotas
 
@@ -729,18 +753,20 @@ async def get_enrichment_quotas(
 @router.post("/enrichment-quotas/reset")
 async def reset_enrichment_quotas(
     connector: str | None = None,
-    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN")),
+    tenant_id: str | None = None,
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN", "SUPERUSER")),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
+    target_tenant = await _resolve_target_tenant(db, actor, tenant_id)
     updated = await reset_monthly_quota(
-        db, tenant_id=actor.tenant_id or "", connector=connector
+        db, tenant_id=target_tenant, connector=connector
     )
     await record_audit_event(
         db,
         action="EXTERNAL_API_QUOTA_RESET",
         actor_user_id=actor.user_id,
         actor_role=actor.role,
-        tenant_id=actor.tenant_id,
+        tenant_id=target_tenant,
         resource_id=connector or "ALL_CONNECTORS",
         metadata={"rows_reset": updated},
         client_ip=actor.client_ip,
