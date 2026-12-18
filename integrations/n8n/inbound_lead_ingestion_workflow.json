@@ -1,0 +1,86 @@
+{
+  "name": "Antigravity — Inbound Lead Discovery & LangGraph Drafts",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "manual-trigger-1",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8555/api/v1/auth/login",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\n  \"email\": \"recruiter@sg-talent.local\",\n  \"password\": \"AntigravityDemo#2026\"\n}",
+        "options": {}
+      },
+      "id": "login-node-1",
+      "name": "1. Login (Group-Scoped JWT)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 300]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "http://host.docker.internal:8555/api/v1/governance/categories",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('1. Login (Group-Scoped JWT)').item.json.access_token }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "categories-node-1",
+      "name": "2. Resolve Permitted Category",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8555/api/v1/outreach/campaigns/run",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('1. Login (Group-Scoped JWT)').item.json.access_token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"category_id\": \"{{ $json.category_id }}\",\n  \"template_slug\": \"job_offerings\",\n  \"country\": \"SG\",\n  \"region\": \"APAC\",\n  \"domain_keywords\": \"AI Security\",\n  \"channel\": \"email\",\n  \"source_connector\": \"n8n_workflow\",\n  \"inline_records\": [\n    {\n      \"company\": \"Straits Cyber Pte Ltd\",\n      \"hiring_manager\": \"Kelvin Chua\",\n      \"job_role\": \"Lead Cloud Security Architect\",\n      \"job_description\": \"Architect zero-trust AI governance and PII encryption pipelines.\",\n      \"requirements\": \"Python, PostgreSQL, PDPA, Kubernetes\",\n      \"country\": \"SG\",\n      \"region\": \"APAC\",\n      \"contact_details\": {\n        \"email\": \"kelvin.chua@straitscyber.sg\",\n        \"phone\": \"+65 9112 3344\",\n        \"linkedin_url\": \"https://linkedin.com/in/kelvinchua-sg\"\n      }\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "campaign-node-1",
+      "name": "3. Ingest & Generate HITL Draft",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [940, 300]
+    }
+  ],
+  "connections": {
+    "Manual Trigger": {
+      "main": [[{ "node": "1. Login (Group-Scoped JWT)", "type": "main", "index": 0 }]]
+    },
+    "1. Login (Group-Scoped JWT)": {
+      "main": [[{ "node": "2. Resolve Permitted Category", "type": "main", "index": 0 }]]
+    },
+    "2. Resolve Permitted Category": {
+      "main": [[{ "node": "3. Ingest & Generate HITL Draft", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1" }
+}

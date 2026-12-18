@@ -1,0 +1,673 @@
+"use client";
+
+import React, { useCallback, useEffect, useState } from "react";
+import { useAuth } from "@/components/AuthProvider";
+import { Badge, Button, Card, CardHeader, Input, Textarea } from "@/components/ui/primitives";
+import { apiFetch } from "@/lib/api";
+
+interface Category {
+  category_id: string;
+  slug: string;
+  name: string;
+  default_jurisdiction: string;
+}
+
+interface Group {
+  group_id: string;
+  name: string;
+  member_ids: string[];
+}
+
+interface UserRow {
+  user_id: string;
+  email: string;
+  full_name: string;
+  role: string;
+}
+
+interface PermRow {
+  id: string;
+  category_id: string;
+  group_id: string;
+  can_view_records: boolean;
+  can_run_discovery: boolean;
+  can_draft_outreach: boolean;
+  can_approve_outreach: boolean;
+  can_unmask_pii: boolean;
+  can_manage_category_kb: boolean;
+  can_export_csv: boolean;
+  can_delete_records: boolean;
+}
+
+interface ExternalAPIRow {
+  config_id: string;
+  connector: string;
+  display_name: string;
+  provider_type: "pdl" | "apollo" | "hunter" | "custom";
+  base_url: string;
+  has_api_key: boolean;
+  api_key_masked: string;
+  subscription_tier: "FREE" | "PAID";
+  monthly_token_limit: number;
+  is_enabled: boolean;
+  is_default: boolean;
+  notes: string;
+}
+
+const PERM_FLAGS = [
+  { key: "can_view_records", label: "View" },
+  { key: "can_run_discovery", label: "Discover" },
+  { key: "can_draft_outreach", label: "Draft" },
+  { key: "can_approve_outreach", label: "Approve" },
+  { key: "can_unmask_pii", label: "Unmask" },
+  { key: "can_manage_category_kb", label: "KB" },
+  { key: "can_export_csv", label: "CSV" },
+  { key: "can_delete_records", label: "Erase" },
+] as const;
+
+export default function AdminPage() {
+  const { user, refreshUser } = useAuth();
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [groups, setGroups] = useState<Group[]>([]);
+  const [users, setUsers] = useState<UserRow[]>([]);
+  const [perms, setPerms] = useState<PermRow[]>([]);
+
+  // Forms
+  const [catSlug, setCatSlug] = useState("");
+  const [catName, setCatName] = useState("");
+  const [catJurisdiction, setCatJurisdiction] = useState("SG-PDPA");
+  const [groupName, setGroupName] = useState("");
+
+  // Custom Entity Schema Builder
+  const [tplSlug, setTplSlug] = useState("partner_resellers");
+  const [tplName, setTplName] = useState("Partner Resellers");
+  const [tplFields, setTplFields] = useState("company, partner_tier, contact_person, country, region");
+  const [tplPii, setTplPii] = useState("contact_person, contact_details.email, contact_details.phone");
+
+  const [statusMsg, setStatusMsg] = useState("");
+  const [error, setError] = useState("");
+
+  // Super Admin External API Config state
+  const [extApis, setExtApis] = useState<ExternalAPIRow[]>([]);
+  const [apiConnector, setApiConnector] = useState("pdl_free_api");
+  const [apiDisplayName, setApiDisplayName] = useState("People Data Labs (PDL)");
+  const [apiProviderType, setApiProviderType] = useState<"pdl" | "apollo" | "hunter" | "custom">("pdl");
+  const [apiBaseUrl, setApiBaseUrl] = useState("https://api.peopledatalabs.com/v5/person/enrich");
+  const [apiToken, setApiToken] = useState("");
+  const [apiTier, setApiTier] = useState<"FREE" | "PAID">("FREE");
+  const [apiMonthlyLimit, setApiMonthlyLimit] = useState(100);
+  const [apiEnabled, setApiEnabled] = useState(true);
+  const [apiDefault, setApiDefault] = useState(true);
+  const [apiNotes, setApiNotes] = useState("");
+
+  const loadAdminData = useCallback(async () => {
+    if (!user) return;
+    try {
+      if (user.role === "SUPERUSER") {
+        const list = await apiFetch<ExternalAPIRow[]>("/governance/external-apis");
+        setExtApis(list);
+        return;
+      }
+      if (user.role !== "CLIENT_ADMIN") return;
+      const [c, g, u, p] = await Promise.all([
+        apiFetch<Category[]>("/governance/categories"),
+        apiFetch<Group[]>("/governance/groups"),
+        apiFetch<UserRow[]>("/governance/users"),
+        apiFetch<PermRow[]>("/governance/permissions"),
+      ]);
+      setCategories(c);
+      setGroups(g);
+      setUsers(u);
+      setPerms(p);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load admin console");
+    }
+  }, [user]);
+
+  useEffect(() => {
+    loadAdminData();
+  }, [loadAdminData]);
+
+  const createCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    try {
+      await apiFetch("/governance/categories", {
+        method: "POST",
+        body: JSON.stringify({
+          slug: catSlug,
+          name: catName,
+          default_jurisdiction: catJurisdiction,
+        }),
+      });
+      setCatSlug("");
+      setCatName("");
+      setStatusMsg("Category created.");
+      await loadAdminData();
+      await refreshUser();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create category");
+    }
+  };
+
+  const createGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    try {
+      await apiFetch("/governance/groups", {
+        method: "POST",
+        body: JSON.stringify({ name: groupName, description: "Team group" }),
+      });
+      setGroupName("");
+      setStatusMsg("User Group created.");
+      await loadAdminData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create group");
+    }
+  };
+
+  const togglePermission = async (
+    categoryId: string,
+    groupId: string,
+    flag: string,
+    nextVal: boolean
+  ) => {
+    const existing = perms.find((p) => p.category_id === categoryId && p.group_id === groupId);
+    const body = {
+      category_id: categoryId,
+      group_id: groupId,
+      can_view_records: existing?.can_view_records || false,
+      can_run_discovery: existing?.can_run_discovery || false,
+      can_draft_outreach: existing?.can_draft_outreach || false,
+      can_approve_outreach: existing?.can_approve_outreach || false,
+      can_unmask_pii: existing?.can_unmask_pii || false,
+      can_manage_category_kb: existing?.can_manage_category_kb || false,
+      can_export_csv: existing?.can_export_csv || false,
+      can_delete_records: existing?.can_delete_records || false,
+      [flag]: nextVal,
+    };
+    await apiFetch("/governance/permissions", { method: "PUT", body: JSON.stringify(body) });
+    await loadAdminData();
+  };
+
+  const toggleMember = async (groupId: string, userId: string, isMember: boolean) => {
+    if (isMember) {
+      await apiFetch(`/governance/groups/${groupId}/members/${userId}`, { method: "DELETE" });
+    } else {
+      await apiFetch(`/governance/groups/${groupId}/members`, {
+        method: "POST",
+        body: JSON.stringify({ user_id: userId }),
+      });
+    }
+    await loadAdminData();
+  };
+
+  const createCustomTemplate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    const fieldNames = tplFields.split(",").map((s) => s.trim()).filter(Boolean);
+    const properties: Record<string, unknown> = {
+      contact_details: {
+        type: "object",
+        properties: {
+          email: { type: "string", format: "email" },
+          phone: { type: "string" },
+          linkedin_url: { type: "string" },
+        },
+      },
+    };
+    for (const f of fieldNames) {
+      properties[f] = { type: "string", title: f.replace(/_/g, " ") };
+    }
+    try {
+      await apiFetch("/governance/templates", {
+        method: "POST",
+        body: JSON.stringify({
+          slug: tplSlug,
+          display_name: tplName,
+          description: "Custom Client Admin Entity Template",
+          json_schema: { type: "object", required: fieldNames, properties },
+          pii_field_paths: tplPii.split(",").map((s) => s.trim()).filter(Boolean),
+          default_outreach_prompt_template: `Draft a compliant outreach note to {{PERSON_1}} using ${tplName} fields.`,
+        }),
+      });
+      setStatusMsg(`Custom entity template '${tplName}' saved.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save template");
+    }
+  };
+
+  const selectExtApiForEdit = (row: ExternalAPIRow) => {
+    setApiConnector(row.connector);
+    setApiDisplayName(row.display_name);
+    setApiProviderType(row.provider_type);
+    setApiBaseUrl(row.base_url);
+    setApiToken("");
+    setApiTier(row.subscription_tier);
+    setApiMonthlyLimit(row.monthly_token_limit);
+    setApiEnabled(row.is_enabled);
+    setApiDefault(row.is_default);
+    setApiNotes(row.notes);
+  };
+
+  const saveExternalApiConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    setStatusMsg("");
+    try {
+      await apiFetch(`/governance/external-apis/${encodeURIComponent(apiConnector.trim())}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          display_name: apiDisplayName,
+          provider_type: apiProviderType,
+          base_url: apiBaseUrl,
+          api_token: apiToken.trim() ? apiToken.trim() : null,
+          subscription_tier: apiTier,
+          monthly_token_limit: Number(apiMonthlyLimit),
+          is_enabled: apiEnabled,
+          is_default: apiDefault,
+          notes: apiNotes,
+        }),
+      });
+      setApiToken("");
+      setStatusMsg(`Saved external API '${apiConnector}' (token encrypted at rest).`);
+      await loadAdminData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save external API configuration");
+    }
+  };
+
+  if (user?.role === "SUPERUSER") {
+    return (
+      <div className="space-y-6">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-900">
+            Super Admin — External API &amp; Token Registry
+          </h1>
+          <p className="text-sm text-slate-500">
+            Select active external APIs, configure encrypted API tokens, and manage FREE/PAID monthly token quotas without restarting.
+          </p>
+        </div>
+
+        {error && (
+          <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-700">
+            {error}
+          </div>
+        )}
+        {statusMsg && (
+          <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2 text-sm text-emerald-800">
+            {statusMsg}
+          </div>
+        )}
+
+        <Card>
+          <CardHeader
+            title="Configured External Enrichment APIs"
+            subtitle="Click Edit on any row to select it, update its token, or switch FREE / PAID tier"
+          />
+          <div className="overflow-x-auto p-5">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 text-slate-500">
+                  <th className="py-2 pr-3">Connector</th>
+                  <th className="py-2 pr-3">Provider</th>
+                  <th className="py-2 pr-3">Tier / Monthly Limit</th>
+                  <th className="py-2 pr-3">Token</th>
+                  <th className="py-2 pr-3">Status</th>
+                  <th className="py-2">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {extApis.map((row) => (
+                  <tr key={row.config_id}>
+                    <td className="py-2.5 pr-3">
+                      <div className="font-semibold text-slate-900">{row.display_name}</div>
+                      <div className="font-mono text-[11px] text-slate-500">{row.connector}</div>
+                    </td>
+                    <td className="py-2.5 pr-3">
+                      <Badge variant="indigo">{row.provider_type.toUpperCase()}</Badge>
+                    </td>
+                    <td className="py-2.5 pr-3">
+                      <Badge variant={row.subscription_tier === "PAID" ? "green" : "amber"}>
+                        {row.subscription_tier}
+                      </Badge>{" "}
+                      <span className="ml-1 text-slate-600">
+                        {row.monthly_token_limit === 0 ? "Unlimited" : `${row.monthly_token_limit}/mo`}
+                      </span>
+                    </td>
+                    <td className="py-2.5 pr-3 font-mono text-[11px]">
+                      {row.has_api_key ? (
+                        <Badge variant="green">{row.api_key_masked}</Badge>
+                      ) : (
+                        <Badge variant="red">Not Set</Badge>
+                      )}
+                    </td>
+                    <td className="py-2.5 pr-3">
+                      <Badge variant={row.is_enabled ? "green" : "slate"}>
+                        {row.is_enabled ? "ENABLED" : "DISABLED"}
+                      </Badge>{" "}
+                      {row.is_default && <Badge variant="blue">DEFAULT</Badge>}
+                    </td>
+                    <td className="py-2.5">
+                      <Button size="sm" variant="secondary" onClick={() => selectExtApiForEdit(row)}>
+                        Edit / Set Token
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+
+        <Card>
+          <CardHeader
+            title="Configure or Add External API Connector"
+            subtitle="API tokens are AES-256-GCM encrypted using the platform Master KEK and never returned in plaintext"
+          />
+          <form onSubmit={saveExternalApiConfig} className="grid grid-cols-1 gap-3 p-5 md:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600">Connector Slug</label>
+              <Input
+                required
+                value={apiConnector}
+                onChange={(e) => setApiConnector(e.target.value)}
+                placeholder="e.g. pdl_free_api or custom_linkedin_feed"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600">Display Name</label>
+              <Input
+                required
+                value={apiDisplayName}
+                onChange={(e) => setApiDisplayName(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600">Provider Type</label>
+              <select
+                value={apiProviderType}
+                onChange={(e) =>
+                  setApiProviderType(e.target.value as "pdl" | "apollo" | "hunter" | "custom")
+                }
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              >
+                <option value="pdl">People Data Labs (PDL)</option>
+                <option value="apollo">Apollo.io</option>
+                <option value="hunter">Hunter.io</option>
+                <option value="custom">Custom REST Endpoint</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600">Endpoint Base URL</label>
+              <Input
+                value={apiBaseUrl}
+                onChange={(e) => setApiBaseUrl(e.target.value)}
+                placeholder="https://api.peopledatalabs.com/v5/person/enrich"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600">
+                API Token / Key (leave blank to keep existing stored token)
+              </label>
+              <Input
+                type="password"
+                value={apiToken}
+                onChange={(e) => setApiToken(e.target.value)}
+                placeholder="Paste vendor API key/token"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">Subscription Tier</label>
+                <select
+                  value={apiTier}
+                  onChange={(e) => setApiTier(e.target.value as "FREE" | "PAID")}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                >
+                  <option value="FREE">FREE (Monthly Reset Cap)</option>
+                  <option value="PAID">PAID</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  Monthly Token Limit (0 = Unlimited)
+                </label>
+                <Input
+                  type="number"
+                  min={0}
+                  value={apiMonthlyLimit}
+                  onChange={(e) => setApiMonthlyLimit(Number(e.target.value))}
+                />
+              </div>
+            </div>
+            <div className="md:col-span-2">
+              <label className="mb-1 block text-xs font-medium text-slate-600">
+                Available Token Details &amp; Plan Notes
+              </label>
+              <Textarea
+                rows={2}
+                value={apiNotes}
+                onChange={(e) => setApiNotes(e.target.value)}
+                placeholder="e.g. Free tier 100 credits/mo resets on 1st UTC; upgrade to PAID when scaling."
+              />
+            </div>
+            <div className="flex items-center gap-6 md:col-span-2">
+              <label className="flex items-center gap-2 text-sm text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={apiEnabled}
+                  onChange={(e) => setApiEnabled(e.target.checked)}
+                  className="h-4 w-4 accent-blue-600"
+                />
+                Enable Connector for Discovery
+              </label>
+              <label className="flex items-center gap-2 text-sm text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={apiDefault}
+                  onChange={(e) => setApiDefault(e.target.checked)}
+                  className="h-4 w-4 accent-blue-600"
+                />
+                Set as Platform Default API
+              </label>
+            </div>
+            <div className="md:col-span-2">
+              <Button type="submit">Save External API Configuration</Button>
+            </div>
+          </form>
+        </Card>
+      </div>
+    );
+  }
+
+  if (user?.role !== "CLIENT_ADMIN") {
+    return (
+      <Card className="p-8 text-center text-sm text-slate-500">
+        Admin Governance Console requires the CLIENT_ADMIN or SUPERUSER role.
+      </Card>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-bold text-slate-900">Admin Governance Console</h1>
+        <p className="text-sm text-slate-500">
+          Manage Categories, Custom Entity Schemas, User Groups, and the Category-Group Permission Matrix.
+        </p>
+      </div>
+
+      {error && (
+        <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-700">
+          {error}
+        </div>
+      )}
+      {statusMsg && (
+        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2 text-sm text-emerald-800">
+          {statusMsg}
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <Card>
+          <CardHeader title="Create Category" subtitle="Boundary for records, KB & outreach" />
+          <form onSubmit={createCategory} className="space-y-3 p-5">
+            <Input
+              required
+              placeholder="Slug (e.g. sg-tech-hiring)"
+              value={catSlug}
+              onChange={(e) => setCatSlug(e.target.value)}
+            />
+            <Input
+              required
+              placeholder="Display Name (e.g. SG Tech Hiring)"
+              value={catName}
+              onChange={(e) => setCatName(e.target.value)}
+            />
+            <select
+              value={catJurisdiction}
+              onChange={(e) => setCatJurisdiction(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            >
+              <option value="SG-PDPA">SG-PDPA</option>
+              <option value="EU-GDPR">EU-GDPR</option>
+              <option value="GLOBAL">GLOBAL</option>
+            </select>
+            <Button type="submit">Create Category</Button>
+          </form>
+        </Card>
+
+        <Card>
+          <CardHeader title="Create User Group" subtitle="Assign users & category permissions" />
+          <form onSubmit={createGroup} className="space-y-3 p-5">
+            <Input
+              required
+              placeholder="Group Name (e.g. SG Recruiting Squad)"
+              value={groupName}
+              onChange={(e) => setGroupName(e.target.value)}
+            />
+            <Button type="submit">Create User Group</Button>
+
+            <div className="mt-4 space-y-2 border-t border-slate-100 pt-3">
+              {groups.map((g) => (
+                <div key={g.group_id} className="rounded-lg border border-slate-200 p-3 text-xs">
+                  <div className="font-semibold text-slate-800">{g.name}</div>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {users.map((u) => {
+                      const active = g.member_ids.includes(u.user_id);
+                      return (
+                        <button
+                          key={u.user_id}
+                          type="button"
+                          onClick={() => toggleMember(g.group_id, u.user_id, active)}
+                          className={`rounded-full border px-2.5 py-0.5 text-[11px] ${
+                            active
+                              ? "border-blue-500 bg-blue-50 text-blue-700"
+                              : "border-slate-200 bg-white text-slate-500"
+                          }`}
+                        >
+                          {active ? "✓ " : "+ "}
+                          {u.email}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </form>
+        </Card>
+      </div>
+
+      {/* Category-Group Permission Matrix */}
+      <Card>
+        <CardHeader
+          title="Category × Group Permission Matrix"
+          subtitle="Live toggles immediately update FastAPI, MCP context, and Hybrid RAG containment"
+        />
+        <div className="overflow-x-auto p-5">
+          <table className="w-full text-left text-xs">
+            <thead>
+              <tr className="border-b border-slate-200 text-slate-500">
+                <th className="py-2 pr-4">Category</th>
+                <th className="py-2 pr-4">User Group</th>
+                {PERM_FLAGS.map((f) => (
+                  <th key={f.key} className="py-2 px-2 text-center">
+                    {f.label}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {categories.flatMap((c) =>
+                groups.map((g) => {
+                  const row = perms.find(
+                    (p) => p.category_id === c.category_id && p.group_id === g.group_id
+                  );
+                  return (
+                    <tr key={`${c.category_id}-${g.group_id}`}>
+                      <td className="py-2.5 pr-4 font-semibold text-slate-900">
+                        {c.name}{" "}
+                        <Badge variant="indigo">{c.default_jurisdiction}</Badge>
+                      </td>
+                      <td className="py-2.5 pr-4 text-slate-700">{g.name}</td>
+                      {PERM_FLAGS.map((f) => {
+                        const checked = Boolean(row?.[f.key]);
+                        return (
+                          <td key={f.key} className="py-2.5 px-2 text-center">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) =>
+                                togglePermission(c.category_id, g.group_id, f.key, e.target.checked)
+                              }
+                              className="h-4 w-4 accent-blue-600 cursor-pointer"
+                            />
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+
+      {/* Custom Entity Schema Builder */}
+      <Card>
+        <CardHeader
+          title="Custom Entity Schema Builder"
+          subtitle="Define new target entity schemas + PII field paths alongside the 4 baseline templates"
+        />
+        <form onSubmit={createCustomTemplate} className="grid grid-cols-1 gap-3 p-5 md:grid-cols-2">
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-600">Template Slug</label>
+            <Input value={tplSlug} onChange={(e) => setTplSlug(e.target.value)} required />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-600">Display Name</label>
+            <Input value={tplName} onChange={(e) => setTplName(e.target.value)} required />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-600">
+              Schema Fields (comma-separated)
+            </label>
+            <Textarea rows={2} value={tplFields} onChange={(e) => setTplFields(e.target.value)} />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-600">
+              PII Field Paths (tokenized before LLM & encrypted in Vault)
+            </label>
+            <Textarea rows={2} value={tplPii} onChange={(e) => setTplPii(e.target.value)} />
+          </div>
+          <div className="md:col-span-2">
+            <Button type="submit">Register Custom Entity Template</Button>
+          </div>
+        </form>
+      </Card>
+    </div>
+  );
+}

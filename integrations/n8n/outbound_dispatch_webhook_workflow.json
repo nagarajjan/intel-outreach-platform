@@ -1,0 +1,36 @@
+{
+  "name": "Antigravity — Outbound Signed HITL Dispatch Receiver",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "outreach-dispatch",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "webhook-node-1",
+      "name": "Approved Outreach Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300],
+      "webhookId": "antigravity-outreach-dispatch"
+    },
+    {
+      "parameters": {
+        "jsCode": "const payload = $input.first().json.body ?? $input.first().json;\nconst headers = $input.first().json.headers ?? {};\nreturn [{\n  json: {\n    received_at: new Date().toISOString(),\n    signature_present: Boolean(headers['x-antigravity-signature']),\n    draft_id: payload.draft_id,\n    category_id: payload.category_id,\n    channel: payload.channel,\n    jurisdiction: payload.jurisdiction,\n    recipient_email: payload.recipient_email,\n    subject: payload.subject,\n    body: payload.body,\n    approval_token_jti: payload.approval_token_jti\n  }\n}];"
+      },
+      "id": "inspect-node-1",
+      "name": "Normalize Approved Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [500, 300]
+    }
+  ],
+  "connections": {
+    "Approved Outreach Webhook": {
+      "main": [[{ "node": "Normalize Approved Payload", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1" }
+}

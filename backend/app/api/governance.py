@@ -1,0 +1,866 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database import get_db
+from app.mcp_servers.enrichment_quota import list_tenant_quotas, reset_monthly_quota
+from app.models.tables import (
+    Category,
+    CategoryGroupPermission,
+    EntityTemplate,
+    ExternalAPIConfig,
+    LIAAssessment,
+    SuppressionEntry,
+    Tenant,
+    User,
+    UserGroup,
+    UserGroupMember,
+)
+from app.schemas.governance import (
+    CategoryCreate,
+    CategoryGroupPermissionOut,
+    CategoryGroupPermissionUpsert,
+    CategoryOut,
+    CategoryUpdate,
+    EntityTemplateCreate,
+    EntityTemplateOut,
+    ExternalAPIAvailableOut,
+    ExternalAPIConfigOut,
+    ExternalAPIConfigUpsert,
+    GroupMembershipUpdate,
+    LIACreate,
+    LIAOut,
+    SuppressionCreate,
+    SuppressionOut,
+    UserGroupCreate,
+    UserGroupOut,
+)
+from app.security.audit import record_audit_event
+from app.security.rbac_gbac import ActorContext, get_current_actor, require_roles
+from app.security.vault import encrypt_platform_secret, hash_identifier, mask_secret_token
+
+router = APIRouter(prefix="/governance", tags=["Governance & Schema Registry"])
+
+
+@router.get("/tenants")
+async def list_tenants(
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict]:
+    if actor.role == "SUPERUSER":
+        rows = (await db.execute(select(Tenant))).scalars().all()
+    else:
+        rows = (
+            await db.execute(select(Tenant).where(Tenant.tenant_id == actor.tenant_id))
+        ).scalars().all()
+    return [
+        {
+            "tenant_id": t.tenant_id,
+            "slug": t.slug,
+            "name": t.name,
+            "default_country": t.default_country,
+            "default_region": t.default_region,
+        }
+        for t in rows
+    ]
+
+
+@router.get("/users")
+async def list_tenant_users(
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN", "SUPERUSER")),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict]:
+    stmt = select(User)
+    if actor.role != "SUPERUSER":
+        stmt = stmt.where(User.tenant_id == actor.tenant_id)
+    users = (await db.execute(stmt)).scalars().all()
+    return [
+        {
+            "user_id": u.user_id,
+            "tenant_id": u.tenant_id,
+            "email": u.email,
+            "full_name": u.full_name,
+            "role": u.role,
+            "is_active": u.is_active,
+        }
+        for u in users
+    ]
+
+
+# ----------------------------------------------------------------------------
+# Categories
+# ----------------------------------------------------------------------------
+@router.get("/categories", response_model=list[CategoryOut])
+async def list_categories(
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> list[CategoryOut]:
+    if actor.role == "SUPERUSER":
+        rows = (await db.execute(select(Category))).scalars().all()
+    elif actor.role == "CLIENT_ADMIN":
+        rows = (
+            await db.execute(select(Category).where(Category.tenant_id == actor.tenant_id))
+        ).scalars().all()
+    else:
+        permitted = list(actor.category_perms.keys())
+        if not permitted:
+            return []
+        rows = (
+            await db.execute(
+                select(Category).where(
+                    Category.tenant_id == actor.tenant_id,
+                    Category.category_id.in_(permitted),
+                )
+            )
+        ).scalars().all()
+    return [
+        CategoryOut(
+            category_id=c.category_id,
+            tenant_id=c.tenant_id,
+            slug=c.slug,
+            name=c.name,
+            description=c.description,
+            default_jurisdiction=c.default_jurisdiction,
+            is_active=c.is_active,
+            created_at_utc=c.created_at_utc,
+        )
+        for c in rows
+    ]
+
+
+@router.post("/categories", response_model=CategoryOut, status_code=status.HTTP_201_CREATED)
+async def create_category(
+    payload: CategoryCreate,
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN")),
+    db: AsyncSession = Depends(get_db),
+) -> CategoryOut:
+    cat = Category(
+        tenant_id=actor.tenant_id or "",
+        slug=payload.slug,
+        name=payload.name,
+        description=payload.description,
+        default_jurisdiction=payload.default_jurisdiction,
+        created_by=actor.user_id,
+    )
+    db.add(cat)
+    await db.flush()
+    await record_audit_event(
+        db,
+        action="CATEGORY_CREATED",
+        actor_user_id=actor.user_id,
+        actor_role=actor.role,
+        tenant_id=actor.tenant_id,
+        category_id=cat.category_id,
+        jurisdiction=cat.default_jurisdiction,
+        resource_id=cat.category_id,
+        metadata={"slug": cat.slug, "name": cat.name},
+        client_ip=actor.client_ip,
+    )
+    await db.commit()
+    return CategoryOut(
+        category_id=cat.category_id,
+        tenant_id=cat.tenant_id,
+        slug=cat.slug,
+        name=cat.name,
+        description=cat.description,
+        default_jurisdiction=cat.default_jurisdiction,
+        is_active=cat.is_active,
+        created_at_utc=cat.created_at_utc,
+    )
+
+
+@router.patch("/categories/{category_id}", response_model=CategoryOut)
+async def update_category(
+    category_id: str,
+    payload: CategoryUpdate,
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN")),
+    db: AsyncSession = Depends(get_db),
+) -> CategoryOut:
+    cat = (
+        await db.execute(
+            select(Category).where(
+                Category.category_id == category_id, Category.tenant_id == actor.tenant_id
+            )
+        )
+    ).scalar_one_or_none()
+    if cat is None:
+        raise HTTPException(status_code=404, detail="Category not found in your tenant.")
+    for field_name in ("name", "description", "default_jurisdiction", "is_active"):
+        val = getattr(payload, field_name)
+        if val is not None:
+            setattr(cat, field_name, val)
+    await record_audit_event(
+        db,
+        action="CATEGORY_UPDATED",
+        actor_user_id=actor.user_id,
+        actor_role=actor.role,
+        tenant_id=actor.tenant_id,
+        category_id=cat.category_id,
+        resource_id=cat.category_id,
+        metadata=payload.model_dump(exclude_none=True),
+        client_ip=actor.client_ip,
+    )
+    await db.commit()
+    return CategoryOut(
+        category_id=cat.category_id,
+        tenant_id=cat.tenant_id,
+        slug=cat.slug,
+        name=cat.name,
+        description=cat.description,
+        default_jurisdiction=cat.default_jurisdiction,
+        is_active=cat.is_active,
+        created_at_utc=cat.created_at_utc,
+    )
+
+
+# ----------------------------------------------------------------------------
+# User Groups & Memberships
+# ----------------------------------------------------------------------------
+@router.get("/groups", response_model=list[UserGroupOut])
+async def list_groups(
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN")),
+    db: AsyncSession = Depends(get_db),
+) -> list[UserGroupOut]:
+    groups = (
+        await db.execute(select(UserGroup).where(UserGroup.tenant_id == actor.tenant_id))
+    ).scalars().all()
+    out: list[UserGroupOut] = []
+    for g in groups:
+        members = (
+            await db.execute(
+                select(UserGroupMember.user_id).where(UserGroupMember.group_id == g.group_id)
+            )
+        ).scalars().all()
+        out.append(
+            UserGroupOut(
+                group_id=g.group_id,
+                tenant_id=g.tenant_id,
+                name=g.name,
+                description=g.description,
+                member_ids=list(members),
+                created_at_utc=g.created_at_utc,
+            )
+        )
+    return out
+
+
+@router.post("/groups", response_model=UserGroupOut, status_code=status.HTTP_201_CREATED)
+async def create_group(
+    payload: UserGroupCreate,
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN")),
+    db: AsyncSession = Depends(get_db),
+) -> UserGroupOut:
+    grp = UserGroup(
+        tenant_id=actor.tenant_id or "",
+        name=payload.name,
+        description=payload.description,
+    )
+    db.add(grp)
+    await db.flush()
+    await record_audit_event(
+        db,
+        action="USER_GROUP_CREATED",
+        actor_user_id=actor.user_id,
+        actor_role=actor.role,
+        tenant_id=actor.tenant_id,
+        group_id=grp.group_id,
+        resource_id=grp.group_id,
+        metadata={"name": grp.name},
+        client_ip=actor.client_ip,
+    )
+    await db.commit()
+    return UserGroupOut(
+        group_id=grp.group_id,
+        tenant_id=grp.tenant_id,
+        name=grp.name,
+        description=grp.description,
+        member_ids=[],
+        created_at_utc=grp.created_at_utc,
+    )
+
+
+@router.post("/groups/{group_id}/members")
+async def add_group_member(
+    group_id: str,
+    payload: GroupMembershipUpdate,
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN")),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    grp = (
+        await db.execute(
+            select(UserGroup).where(UserGroup.group_id == group_id, UserGroup.tenant_id == actor.tenant_id)
+        )
+    ).scalar_one_or_none()
+    user = (
+        await db.execute(
+            select(User).where(User.user_id == payload.user_id, User.tenant_id == actor.tenant_id)
+        )
+    ).scalar_one_or_none()
+    if grp is None or user is None:
+        raise HTTPException(status_code=404, detail="Group or user not found in tenant.")
+
+    existing = (
+        await db.execute(
+            select(UserGroupMember).where(
+                UserGroupMember.group_id == group_id, UserGroupMember.user_id == payload.user_id
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is None:
+        db.add(
+            UserGroupMember(
+                group_id=group_id,
+                user_id=payload.user_id,
+                assigned_by=actor.user_id,
+            )
+        )
+    await record_audit_event(
+        db,
+        action="USER_GROUP_MEMBER_ADDED",
+        actor_user_id=actor.user_id,
+        actor_role=actor.role,
+        tenant_id=actor.tenant_id,
+        group_id=group_id,
+        resource_id=payload.user_id,
+        client_ip=actor.client_ip,
+    )
+    await db.commit()
+    return {"status": "added", "group_id": group_id, "user_id": payload.user_id}
+
+
+@router.delete("/groups/{group_id}/members/{user_id}")
+async def remove_group_member(
+    group_id: str,
+    user_id: str,
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN")),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    row = (
+        await db.execute(
+            select(UserGroupMember).where(
+                UserGroupMember.group_id == group_id, UserGroupMember.user_id == user_id
+            )
+        )
+    ).scalar_one_or_none()
+    if row is not None:
+        await db.delete(row)
+    await record_audit_event(
+        db,
+        action="USER_GROUP_MEMBER_REMOVED",
+        actor_user_id=actor.user_id,
+        actor_role=actor.role,
+        tenant_id=actor.tenant_id,
+        group_id=group_id,
+        resource_id=user_id,
+        client_ip=actor.client_ip,
+    )
+    await db.commit()
+    return {"status": "removed", "group_id": group_id, "user_id": user_id}
+
+
+# ----------------------------------------------------------------------------
+# Category-Group Permission Matrix
+# ----------------------------------------------------------------------------
+@router.get("/permissions", response_model=list[CategoryGroupPermissionOut])
+async def list_permissions(
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN")),
+    db: AsyncSession = Depends(get_db),
+) -> list[CategoryGroupPermissionOut]:
+    rows = (
+        await db.execute(
+            select(CategoryGroupPermission).where(
+                CategoryGroupPermission.tenant_id == actor.tenant_id
+            )
+        )
+    ).scalars().all()
+    return [
+        CategoryGroupPermissionOut(
+            id=r.id,
+            tenant_id=r.tenant_id,
+            category_id=r.category_id,
+            group_id=r.group_id,
+            can_view_records=r.can_view_records,
+            can_run_discovery=r.can_run_discovery,
+            can_draft_outreach=r.can_draft_outreach,
+            can_approve_outreach=r.can_approve_outreach,
+            can_unmask_pii=r.can_unmask_pii,
+            can_manage_category_kb=r.can_manage_category_kb,
+            can_export_csv=r.can_export_csv,
+            can_delete_records=r.can_delete_records,
+            updated_at_utc=r.updated_at_utc,
+        )
+        for r in rows
+    ]
+
+
+@router.put("/permissions", response_model=CategoryGroupPermissionOut)
+async def upsert_permission(
+    payload: CategoryGroupPermissionUpsert,
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN")),
+    db: AsyncSession = Depends(get_db),
+) -> CategoryGroupPermissionOut:
+    cat = (
+        await db.execute(
+            select(Category).where(
+                Category.category_id == payload.category_id, Category.tenant_id == actor.tenant_id
+            )
+        )
+    ).scalar_one_or_none()
+    grp = (
+        await db.execute(
+            select(UserGroup).where(
+                UserGroup.group_id == payload.group_id, UserGroup.tenant_id == actor.tenant_id
+            )
+        )
+    ).scalar_one_or_none()
+    if cat is None or grp is None:
+        raise HTTPException(status_code=404, detail="Category or Group not found in your tenant.")
+
+    existing = (
+        await db.execute(
+            select(CategoryGroupPermission).where(
+                CategoryGroupPermission.category_id == payload.category_id,
+                CategoryGroupPermission.group_id == payload.group_id,
+            )
+        )
+    ).scalar_one_or_none()
+
+    now = datetime.now(timezone.utc)
+    if existing is None:
+        existing = CategoryGroupPermission(
+            tenant_id=actor.tenant_id or "",
+            category_id=payload.category_id,
+            group_id=payload.group_id,
+        )
+        db.add(existing)
+
+    for flag in (
+        "can_view_records",
+        "can_run_discovery",
+        "can_draft_outreach",
+        "can_approve_outreach",
+        "can_unmask_pii",
+        "can_manage_category_kb",
+        "can_export_csv",
+        "can_delete_records",
+    ):
+        setattr(existing, flag, getattr(payload, flag))
+    existing.updated_at_utc = now
+    await db.flush()
+
+    await record_audit_event(
+        db,
+        action="CATEGORY_GROUP_PERMISSION_MUTATED",
+        actor_user_id=actor.user_id,
+        actor_role=actor.role,
+        tenant_id=actor.tenant_id,
+        category_id=payload.category_id,
+        group_id=payload.group_id,
+        resource_id=existing.id,
+        metadata=payload.model_dump(),
+        client_ip=actor.client_ip,
+    )
+    await db.commit()
+    return CategoryGroupPermissionOut(
+        id=existing.id,
+        tenant_id=existing.tenant_id,
+        category_id=existing.category_id,
+        group_id=existing.group_id,
+        can_view_records=existing.can_view_records,
+        can_run_discovery=existing.can_run_discovery,
+        can_draft_outreach=existing.can_draft_outreach,
+        can_approve_outreach=existing.can_approve_outreach,
+        can_unmask_pii=existing.can_unmask_pii,
+        can_manage_category_kb=existing.can_manage_category_kb,
+        can_export_csv=existing.can_export_csv,
+        can_delete_records=existing.can_delete_records,
+        updated_at_utc=existing.updated_at_utc,
+    )
+
+
+# ----------------------------------------------------------------------------
+# Extensible Entity Templates
+# ----------------------------------------------------------------------------
+@router.get("/templates", response_model=list[EntityTemplateOut])
+async def list_templates(
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> list[EntityTemplateOut]:
+    if actor.role == "SUPERUSER":
+        rows = (await db.execute(select(EntityTemplate))).scalars().all()
+    else:
+        rows = (
+            await db.execute(
+                select(EntityTemplate).where(
+                    (EntityTemplate.tenant_id == actor.tenant_id)
+                    | (EntityTemplate.tenant_id.is_(None))
+                    | (EntityTemplate.is_shared_readonly == True)  # noqa: E712
+                )
+            )
+        ).scalars().all()
+    return [
+        EntityTemplateOut(
+            template_id=t.template_id,
+            tenant_id=t.tenant_id,
+            category_id=t.category_id,
+            slug=t.slug,
+            display_name=t.display_name,
+            description=t.description,
+            json_schema=t.json_schema,
+            pii_field_paths=t.pii_field_paths,
+            default_outreach_prompt_template=t.default_outreach_prompt_template,
+            is_shared_readonly=t.is_shared_readonly,
+            is_builtin=t.is_builtin,
+            created_at_utc=t.created_at_utc,
+        )
+        for t in rows
+    ]
+
+
+@router.post("/templates", response_model=EntityTemplateOut, status_code=status.HTTP_201_CREATED)
+async def create_template(
+    payload: EntityTemplateCreate,
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN", "SUPERUSER")),
+    db: AsyncSession = Depends(get_db),
+) -> EntityTemplateOut:
+    is_builtin = actor.role == "SUPERUSER"
+    tenant_scope = None if is_builtin else actor.tenant_id
+    tpl = EntityTemplate(
+        tenant_id=tenant_scope,
+        category_id=payload.category_id,
+        slug=payload.slug,
+        display_name=payload.display_name,
+        description=payload.description,
+        json_schema=payload.json_schema,
+        pii_field_paths=payload.pii_field_paths,
+        default_outreach_prompt_template=payload.default_outreach_prompt_template,
+        is_shared_readonly=payload.is_shared_readonly,
+        is_builtin=is_builtin,
+    )
+    db.add(tpl)
+    await db.flush()
+    await record_audit_event(
+        db,
+        action="ENTITY_TEMPLATE_CREATED",
+        actor_user_id=actor.user_id,
+        actor_role=actor.role,
+        tenant_id=tenant_scope,
+        category_id=payload.category_id,
+        template_slug=tpl.slug,
+        resource_id=tpl.template_id,
+        metadata={"pii_field_paths": tpl.pii_field_paths},
+        client_ip=actor.client_ip,
+    )
+    await db.commit()
+    return EntityTemplateOut(
+        template_id=tpl.template_id,
+        tenant_id=tpl.tenant_id,
+        category_id=tpl.category_id,
+        slug=tpl.slug,
+        display_name=tpl.display_name,
+        description=tpl.description,
+        json_schema=tpl.json_schema,
+        pii_field_paths=tpl.pii_field_paths,
+        default_outreach_prompt_template=tpl.default_outreach_prompt_template,
+        is_shared_readonly=tpl.is_shared_readonly,
+        is_builtin=tpl.is_builtin,
+        created_at_utc=tpl.created_at_utc,
+    )
+
+
+# ----------------------------------------------------------------------------
+# Suppression / DNC & GDPR LIA Assessments
+# ----------------------------------------------------------------------------
+@router.get("/suppression", response_model=list[SuppressionOut])
+async def list_suppression(
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN", "APPROVER")),
+    db: AsyncSession = Depends(get_db),
+) -> list[SuppressionOut]:
+    rows = (
+        await db.execute(
+            select(SuppressionEntry).where(SuppressionEntry.tenant_id == actor.tenant_id)
+        )
+    ).scalars().all()
+    return [
+        SuppressionOut(
+            suppression_id=s.suppression_id,
+            channel=s.channel,
+            identifier_hash=s.identifier_hash,
+            reason=s.reason,
+            jurisdiction=s.jurisdiction,
+            created_at_utc=s.created_at_utc,
+        )
+        for s in rows
+    ]
+
+
+@router.post("/suppression", response_model=SuppressionOut, status_code=status.HTTP_201_CREATED)
+async def add_suppression(
+    payload: SuppressionCreate,
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN")),
+    db: AsyncSession = Depends(get_db),
+) -> SuppressionOut:
+    id_hash = hash_identifier(payload.identifier_value)
+    entry = SuppressionEntry(
+        tenant_id=actor.tenant_id or "",
+        channel=payload.channel,
+        identifier_hash=id_hash,
+        reason=payload.reason,
+        jurisdiction=payload.jurisdiction,
+    )
+    db.add(entry)
+    await db.flush()
+    await record_audit_event(
+        db,
+        action="SUPPRESSION_ENTRY_ADDED",
+        actor_user_id=actor.user_id,
+        actor_role=actor.role,
+        tenant_id=actor.tenant_id,
+        jurisdiction=payload.jurisdiction,
+        resource_id=entry.suppression_id,
+        metadata={"channel": payload.channel, "reason": payload.reason},
+        client_ip=actor.client_ip,
+    )
+    await db.commit()
+    return SuppressionOut(
+        suppression_id=entry.suppression_id,
+        channel=entry.channel,
+        identifier_hash=entry.identifier_hash,
+        reason=entry.reason,
+        jurisdiction=entry.jurisdiction,
+        created_at_utc=entry.created_at_utc,
+    )
+
+
+@router.get("/lia", response_model=list[LIAOut])
+async def list_lia(
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> list[LIAOut]:
+    permitted = actor.permitted_category_ids("can_view_records")
+    if not permitted:
+        return []
+    rows = (
+        await db.execute(
+            select(LIAAssessment).where(
+                LIAAssessment.tenant_id == actor.tenant_id,
+                LIAAssessment.category_id.in_(permitted),
+            )
+        )
+    ).scalars().all()
+    return [
+        LIAOut(
+            lia_id=r.lia_id,
+            tenant_id=r.tenant_id,
+            category_id=r.category_id,
+            purpose=r.purpose,
+            necessity_summary=r.necessity_summary,
+            balancing_test=r.balancing_test,
+            retention_days=r.retention_days,
+            is_active=r.is_active,
+            created_at_utc=r.created_at_utc,
+        )
+        for r in rows
+    ]
+
+
+@router.post("/lia", response_model=LIAOut, status_code=status.HTTP_201_CREATED)
+async def create_lia(
+    payload: LIACreate,
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN")),
+    db: AsyncSession = Depends(get_db),
+) -> LIAOut:
+    lia = LIAAssessment(
+        tenant_id=actor.tenant_id or "",
+        category_id=payload.category_id,
+        purpose=payload.purpose,
+        necessity_summary=payload.necessity_summary,
+        balancing_test=payload.balancing_test,
+        approved_by=actor.user_id,
+        retention_days=payload.retention_days,
+    )
+    db.add(lia)
+    await db.flush()
+    await record_audit_event(
+        db,
+        action="GDPR_LIA_LOGGED",
+        actor_user_id=actor.user_id,
+        actor_role=actor.role,
+        tenant_id=actor.tenant_id,
+        category_id=payload.category_id,
+        jurisdiction="EU-GDPR",
+        resource_id=lia.lia_id,
+        metadata={"purpose": payload.purpose, "retention_days": payload.retention_days},
+        client_ip=actor.client_ip,
+    )
+    await db.commit()
+    return LIAOut(
+        lia_id=lia.lia_id,
+        tenant_id=lia.tenant_id,
+        category_id=lia.category_id,
+        purpose=lia.purpose,
+        necessity_summary=lia.necessity_summary,
+        balancing_test=lia.balancing_test,
+        retention_days=lia.retention_days,
+        is_active=lia.is_active,
+        created_at_utc=lia.created_at_utc,
+    )
+
+
+# ----------------------------------------------------------------------------
+# External Enrichment Monthly Quotas (FREE / PAID Subscription Control)
+# ----------------------------------------------------------------------------
+@router.get("/enrichment-quotas")
+async def get_enrichment_quotas(
+    actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict]:
+    if not actor.tenant_id:
+        return []
+    quotas = await list_tenant_quotas(db, tenant_id=actor.tenant_id)
+    await db.commit()
+    return quotas
+
+
+@router.post("/enrichment-quotas/reset")
+async def reset_enrichment_quotas(
+    connector: str | None = None,
+    actor: ActorContext = Depends(require_roles("CLIENT_ADMIN")),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    updated = await reset_monthly_quota(
+        db, tenant_id=actor.tenant_id or "", connector=connector
+    )
+    await record_audit_event(
+        db,
+        action="EXTERNAL_API_QUOTA_RESET",
+        actor_user_id=actor.user_id,
+        actor_role=actor.role,
+        tenant_id=actor.tenant_id,
+        resource_id=connector or "ALL_CONNECTORS",
+        metadata={"rows_reset": updated},
+        client_ip=actor.client_ip,
+    )
+    await db.commit()
+    return {"status": "reset", "rows_reset": updated, "connector": connector or "ALL"}
+
+
+# ----------------------------------------------------------------------------
+# Super Admin External API & Token Configuration Registry
+# ----------------------------------------------------------------------------
+def _serialize_ext_api(row: ExternalAPIConfig) -> ExternalAPIConfigOut:
+    return ExternalAPIConfigOut(
+        config_id=row.config_id,
+        connector=row.connector,
+        display_name=row.display_name,
+        provider_type=row.provider_type,
+        base_url=row.base_url,
+        has_api_key=bool(row.encrypted_api_key_b64),
+        api_key_masked=row.api_key_masked,
+        subscription_tier=row.subscription_tier,
+        monthly_token_limit=row.monthly_token_limit,
+        is_enabled=row.is_enabled,
+        is_default=row.is_default,
+        notes=row.notes,
+        updated_at_utc=row.updated_at_utc,
+    )
+
+
+@router.get("/external-apis", response_model=list[ExternalAPIConfigOut])
+async def list_external_apis(
+    _actor: ActorContext = Depends(require_roles("SUPERUSER")),
+    db: AsyncSession = Depends(get_db),
+) -> list[ExternalAPIConfigOut]:
+    rows = (
+        await db.execute(select(ExternalAPIConfig).order_by(ExternalAPIConfig.connector.asc()))
+    ).scalars().all()
+    return [_serialize_ext_api(r) for r in rows]
+
+
+@router.put("/external-apis/{connector}", response_model=ExternalAPIConfigOut)
+async def upsert_external_api(
+    connector: str,
+    payload: ExternalAPIConfigUpsert,
+    actor: ActorContext = Depends(require_roles("SUPERUSER")),
+    db: AsyncSession = Depends(get_db),
+) -> ExternalAPIConfigOut:
+    if payload.is_default:
+        others = (
+            await db.execute(select(ExternalAPIConfig).where(ExternalAPIConfig.connector != connector))
+        ).scalars().all()
+        for o in others:
+            o.is_default = False
+
+    row = (
+        await db.execute(select(ExternalAPIConfig).where(ExternalAPIConfig.connector == connector))
+    ).scalar_one_or_none()
+    now = datetime.now(timezone.utc)
+    if row is None:
+        row = ExternalAPIConfig(connector=connector, display_name=payload.display_name)
+        db.add(row)
+
+    row.display_name = payload.display_name
+    row.provider_type = payload.provider_type
+    row.base_url = payload.base_url
+    row.subscription_tier = payload.subscription_tier
+    row.monthly_token_limit = payload.monthly_token_limit
+    row.is_enabled = payload.is_enabled
+    row.is_default = payload.is_default
+    row.notes = payload.notes
+    row.updated_by = actor.user_id
+    row.updated_at_utc = now
+
+    if payload.api_token is not None and payload.api_token.strip():
+        clean_tok = payload.api_token.strip()
+        row.encrypted_api_key_b64 = encrypt_platform_secret(clean_tok)
+        row.api_key_masked = mask_secret_token(clean_tok)
+
+    await db.flush()
+    await record_audit_event(
+        db,
+        action="SUPERUSER_EXTERNAL_API_CONFIGURED",
+        actor_user_id=actor.user_id,
+        actor_role=actor.role,
+        resource_id=connector,
+        metadata={
+            "provider_type": row.provider_type,
+            "subscription_tier": row.subscription_tier,
+            "monthly_token_limit": row.monthly_token_limit,
+            "is_enabled": row.is_enabled,
+            "is_default": row.is_default,
+            "token_updated": bool(payload.api_token and payload.api_token.strip()),
+        },
+        client_ip=actor.client_ip,
+    )
+    await db.commit()
+    return _serialize_ext_api(row)
+
+
+@router.get("/external-apis/available", response_model=list[ExternalAPIAvailableOut])
+async def list_available_external_apis(
+    _actor: ActorContext = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_db),
+) -> list[ExternalAPIAvailableOut]:
+    rows = (
+        await db.execute(
+            select(ExternalAPIConfig)
+            .where(ExternalAPIConfig.is_enabled == True)  # noqa: E712
+            .order_by(ExternalAPIConfig.is_default.desc(), ExternalAPIConfig.connector.asc())
+        )
+    ).scalars().all()
+    return [
+        ExternalAPIAvailableOut(
+            connector=r.connector,
+            display_name=r.display_name,
+            provider_type=r.provider_type,
+            subscription_tier=r.subscription_tier,
+            monthly_token_limit=r.monthly_token_limit,
+            is_default=r.is_default,
+            has_api_key=bool(r.encrypted_api_key_b64),
+        )
+        for r in rows
+    ]
