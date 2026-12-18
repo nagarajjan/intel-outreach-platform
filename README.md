@@ -40,3 +40,9 @@ Open `http://localhost:3555/login` (see `.env.example` or `seed_data.py` for see
 - **Phase 2:** [FastAPI Backend, MCP Servers, Hybrid RAG, LiteLLM Gateway & LangGraph](backend/app/)
 - **Phase 3:** [Next.js 15 Governance & Category Workspace UI](frontend/src/)
 - **Phase 4:** [Docker Compose](docker-compose.yml), [Seed Script](backend/seeds/seed_data.py), [Pytest Integration Suite](backend/tests/)
+
+
+
+git clone https://github.com/nagarajjan/intel-outreach-platform.git
+cd intel-outreach-platform
+docker compose up --build -d
