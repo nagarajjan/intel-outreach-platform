@@ -62,6 +62,30 @@ interface ExternalAPIRow {
   notes: string;
 }
 
+interface EnrichmentQuotaRow {
+  connector: string;
+  period_ym: string;
+  tier: string;
+  credits_used: number;
+  monthly_limit: number;
+  remaining_credits: number | null;
+  unlimited: boolean;
+  last_reset_utc: string;
+  next_reset_utc: string;
+}
+
+interface ValidationResult {
+  connector: string;
+  provider_type: string;
+  valid: boolean;
+  status_code: number | null;
+  message: string;
+  vendor_plan: string | null;
+  vendor_credits_remaining: number | null;
+  vendor_credits_used: number | null;
+  vendor_reset_date: string | null;
+}
+
 const PERM_FLAGS = [
   { key: "can_view_records", label: "View" },
   { key: "can_run_discovery", label: "Discover" },
@@ -97,8 +121,11 @@ export default function AdminPage() {
   const [statusMsg, setStatusMsg] = useState("");
   const [error, setError] = useState("");
 
-  // Super Admin External API Config state
+  // Super Admin External API Config & Quota state
   const [extApis, setExtApis] = useState<ExternalAPIRow[]>([]);
+  const [quotas, setQuotas] = useState<EnrichmentQuotaRow[]>([]);
+  const [validatingConnector, setValidatingConnector] = useState<string | null>(null);
+  const [validationRes, setValidationRes] = useState<ValidationResult | null>(null);
   const [apiConnector, setApiConnector] = useState("pdl_free_api");
   const [apiDisplayName, setApiDisplayName] = useState("People Data Labs (PDL)");
   const [apiProviderType, setApiProviderType] = useState<"pdl" | "apollo" | "hunter" | "custom">("pdl");
@@ -127,16 +154,18 @@ export default function AdminPage() {
         }
       }
       const q = user.role === "SUPERUSER" && scopedTenantId ? `?tenant_id=${scopedTenantId}` : "";
-      const [c, g, u, p] = await Promise.all([
+      const [c, g, u, p, qRows] = await Promise.all([
         apiFetch<Category[]>(`/governance/categories${q}`),
         apiFetch<Group[]>(`/governance/groups${q}`),
         apiFetch<UserRow[]>(`/governance/users${q}`),
         apiFetch<PermRow[]>(`/governance/permissions${q}`),
+        apiFetch<EnrichmentQuotaRow[]>(`/governance/enrichment-quotas${q}`),
       ]);
       setCategories(c);
       setGroups(g);
       setUsers(u);
       setPerms(p);
+      setQuotas(qRows);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load admin console");
     }
@@ -300,6 +329,44 @@ export default function AdminPage() {
     }
   };
 
+  const validateExternalApi = async (connector: string, unsavedToken?: string) => {
+    setError("");
+    setValidationRes(null);
+    setValidatingConnector(connector);
+    try {
+      const res = await apiFetch<ValidationResult>(
+        `/governance/external-apis/${encodeURIComponent(connector)}/validate`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            api_token: unsavedToken && unsavedToken.trim() ? unsavedToken.trim() : null,
+          }),
+        }
+      );
+      setValidationRes(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Validation failed");
+    } finally {
+      setValidatingConnector(null);
+    }
+  };
+
+  const resetConnectorQuota = async (connector?: string) => {
+    setError("");
+    setStatusMsg("");
+    try {
+      const params = new URLSearchParams();
+      if (connector) params.set("connector", connector);
+      if (user?.role === "SUPERUSER" && targetTenantId) params.set("tenant_id", targetTenantId);
+      const qs = params.toString() ? `?${params.toString()}` : "";
+      await apiFetch(`/governance/enrichment-quotas/reset${qs}`, { method: "POST" });
+      setStatusMsg(`Monthly quota counter reset for ${connector || "all connectors"}.`);
+      await loadAdminData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to reset quota");
+    }
+  };
+
   const openBreakGlass = async () => {
     if (!targetTenantId) return;
     setError("");
@@ -426,9 +493,19 @@ export default function AdminPage() {
                         {row.is_default && <Badge variant="blue">DEFAULT</Badge>}
                       </td>
                       <td className="py-2.5">
-                        <Button size="sm" variant="secondary" onClick={() => selectExtApiForEdit(row)}>
-                          Edit / Set Token
-                        </Button>
+                        <div className="flex flex-wrap gap-1.5">
+                          <Button size="sm" variant="secondary" onClick={() => selectExtApiForEdit(row)}>
+                            Edit / Set Token
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={validatingConnector === row.connector}
+                            onClick={() => validateExternalApi(row.connector)}
+                          >
+                            {validatingConnector === row.connector ? "Checking..." : "Test Key"}
+                          </Button>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -549,10 +626,127 @@ export default function AdminPage() {
                   Set as Platform Default API
                 </label>
               </div>
-              <div className="md:col-span-2">
+              <div className="flex flex-wrap gap-2 md:col-span-2">
                 <Button type="submit">Save External API Configuration</Button>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={validatingConnector === apiConnector}
+                  onClick={() => validateExternalApi(apiConnector, apiToken)}
+                >
+                  {validatingConnector === apiConnector
+                    ? "Testing Key..."
+                    : "Test Key & Check Live Balance"}
+                </Button>
               </div>
             </form>
+            {validationRes && (
+              <div
+                className={`mx-5 mb-5 rounded-lg border p-3 text-xs ${
+                  validationRes.valid
+                    ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                    : "border-rose-200 bg-rose-50 text-rose-900"
+                }`}
+              >
+                <div className="flex flex-wrap items-center gap-2 font-semibold">
+                  <Badge variant={validationRes.valid ? "green" : "red"}>
+                    {validationRes.valid ? "VALID API KEY" : "INVALID / BLOCKED"}
+                  </Badge>
+                  <span>{validationRes.connector}</span>
+                  {validationRes.status_code !== null && (
+                    <span className="font-mono">HTTP {validationRes.status_code}</span>
+                  )}
+                </div>
+                <p className="mt-1">{validationRes.message}</p>
+                <div className="mt-2 flex flex-wrap gap-4 text-[11px]">
+                  {validationRes.vendor_plan && (
+                    <span>
+                      <strong>Vendor Plan:</strong> {validationRes.vendor_plan}
+                    </span>
+                  )}
+                  {validationRes.vendor_credits_remaining !== null && (
+                    <span>
+                      <strong>Vendor Credits Remaining:</strong>{" "}
+                      {validationRes.vendor_credits_remaining}
+                    </span>
+                  )}
+                  {validationRes.vendor_credits_used !== null && (
+                    <span>
+                      <strong>Vendor Credits Used:</strong> {validationRes.vendor_credits_used}
+                    </span>
+                  )}
+                  {validationRes.vendor_reset_date && (
+                    <span>
+                      <strong>Vendor Reset Date:</strong> {validationRes.vendor_reset_date}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+          </Card>
+
+          <Card>
+            <CardHeader
+              title="Monthly Token Availability & Quota Tracker"
+              subtitle="Per-tenant monthly usage (auto-resets every UTC month YYYY-MM) with manual test reset"
+              action={
+                <Button size="sm" variant="secondary" onClick={() => resetConnectorQuota()}>
+                  Reset All Counters
+                </Button>
+              }
+            />
+            <div className="overflow-x-auto p-5">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500">
+                    <th className="py-2 pr-3">Connector</th>
+                    <th className="py-2 pr-3">Period (UTC)</th>
+                    <th className="py-2 pr-3">Tier</th>
+                    <th className="py-2 pr-3">Used / Limit</th>
+                    <th className="py-2 pr-3">Available Tokens</th>
+                    <th className="py-2 pr-3">Next Auto-Reset</th>
+                    <th className="py-2">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {quotas.map((q) => (
+                    <tr key={q.connector}>
+                      <td className="py-2 pr-3 font-mono font-semibold text-slate-800">
+                        {q.connector}
+                      </td>
+                      <td className="py-2 pr-3 text-slate-600">{q.period_ym}</td>
+                      <td className="py-2 pr-3">
+                        <Badge variant={q.tier === "PAID" ? "green" : "amber"}>{q.tier}</Badge>
+                      </td>
+                      <td className="py-2 pr-3 text-slate-700">
+                        {q.credits_used} / {q.unlimited ? "∞" : q.monthly_limit}
+                      </td>
+                      <td className="py-2 pr-3">
+                        <Badge
+                          variant={
+                            q.unlimited || (q.remaining_credits ?? 0) > 0 ? "green" : "red"
+                          }
+                        >
+                          {q.unlimited ? "Unlimited" : `${q.remaining_credits} left`}
+                        </Badge>
+                      </td>
+                      <td className="py-2 pr-3 text-slate-500">
+                        {new Date(q.next_reset_utc).toLocaleDateString()}
+                      </td>
+                      <td className="py-2">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => resetConnectorQuota(q.connector)}
+                        >
+                          Reset
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </Card>
         </>
       )}

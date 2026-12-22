@@ -531,3 +531,92 @@ async def test_superuser_external_api_selection_and_encrypted_token(
         },
     )
     assert blocked.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_superuser_validate_api_key_and_vendor_balance(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    class _FakeResp:
+        def __init__(self, status_code: int, body: dict, headers: dict | None = None) -> None:
+            self.status_code = status_code
+            self._body = body
+            self.headers = headers or {}
+
+        def json(self) -> dict:
+            return self._body
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url: str, headers=None, params=None, **kwargs):
+            if "api.hunter.io/v2/account" in url:
+                return _FakeResp(
+                    200,
+                    {
+                        "data": {
+                            "plan_name": "Free",
+                            "reset_date": "2027-01-01",
+                            "requests": {"searches": {"used": 12, "remaining": 38}},
+                        }
+                    },
+                )
+            if "api.apollo.io/api/v1/auth/health" in url:
+                if (headers or {}).get("x-api-key") == "bad-key":
+                    return _FakeResp(401, {"error": "Invalid key"})
+                return _FakeResp(200, {"is_logged_in": True})
+            if "api.peopledatalabs.com" in url:
+                return _FakeResp(
+                    404,
+                    {"status": 404},
+                    headers={"x-totallimit-remaining": "97", "x-lifetime-used": "3"},
+                )
+            return _FakeResp(404, {})
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    su_headers, _ = await login_as(client, "superuser@antigravity.local")
+
+    # Hunter validation returns plan, remaining, used, reset_date
+    h_res = await client.post(
+        "/api/v1/governance/external-apis/hunter_free_api/validate",
+        headers=su_headers,
+        json={"api_token": "hunt_test_1234"},
+    )
+    assert h_res.status_code == 200, h_res.text
+    hb = h_res.json()
+    assert hb["valid"] is True
+    assert hb["vendor_plan"] == "Free"
+    assert hb["vendor_credits_remaining"] == 38
+    assert hb["vendor_credits_used"] == 12
+    assert hb["vendor_reset_date"] == "2027-01-01"
+
+    # PDL validation parses X-TotalLimit-Remaining header on 404 probe (0 credits spent)
+    p_res = await client.post(
+        "/api/v1/governance/external-apis/pdl_free_api/validate",
+        headers=su_headers,
+        json={"api_token": "pdl_test_1234"},
+    )
+    assert p_res.status_code == 200
+    pb = p_res.json()
+    assert pb["valid"] is True
+    assert pb["vendor_credits_remaining"] == 97
+    assert pb["vendor_credits_used"] == 3
+
+    # Invalid Apollo key returns valid=False with HTTP 401
+    a_bad = await client.post(
+        "/api/v1/governance/external-apis/apollo_free_api/validate",
+        headers=su_headers,
+        json={"api_token": "bad-key"},
+    )
+    assert a_bad.status_code == 200
+    assert a_bad.json()["valid"] is False
+    assert a_bad.json()["status_code"] == 401

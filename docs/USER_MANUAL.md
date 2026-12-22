@@ -97,7 +97,9 @@ Every AI-generated outreach draft must pass human review before any communicatio
 - **`SUPERUSER` View (Super Admin — External API & Token Registry):**
   1. Select any preset external API (`pdl_free_api`, `apollo_free_api`, `hunter_free_api`) or enter a custom connector slug and endpoint URL.
   2. Paste the vendor **API Token / Key** (encrypted at rest with AES-256-GCM; masked in UI) and document **Available Token Details & Plan Notes**.
-  3. Choose **Subscription Tier** (`FREE` vs `PAID`), set **Monthly Token Limit** (`0` for unlimited), and toggle **Enable Connector** or **Set as Platform Default API**—taking effect immediately in Entity Explorer (`/explorer`) and API calls.
+  3. Click **Test Key & Check Live Balance** (or **Test Key** on any row) to validate whether the key is active and inspect live vendor credits (`Hunter /v2/account`, `PDL X-TotalLimit-Remaining`, `Apollo /auth/health`).
+  4. Choose **Subscription Tier** (`FREE` vs `PAID`), set **Monthly Token Limit** (`0` for unlimited), and toggle **Enable Connector** or **Set as Platform Default API**—taking effect immediately in Entity Explorer (`/explorer`) and API calls.
+  5. Monitor per-tenant monthly usage and remaining credits in **Monthly Token Availability & Quota Tracker** (auto-resets every UTC month `YYYY-MM`, with one-click **Reset** for testing).
 
 ---
 

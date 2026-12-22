@@ -166,3 +166,19 @@ class ExternalAPIAvailableOut(BaseModel):
     monthly_token_limit: int
     is_default: bool
     has_api_key: bool
+
+
+class ExternalAPIValidateRequest(BaseModel):
+    api_token: str | None = None  # Optional unsaved token to test before saving
+
+
+class ExternalAPIValidateResponse(BaseModel):
+    connector: str
+    provider_type: str
+    valid: bool
+    status_code: int | None = None
+    message: str
+    vendor_plan: str | None = None
+    vendor_credits_remaining: int | None = None
+    vendor_credits_used: int | None = None
+    vendor_reset_date: str | None = None

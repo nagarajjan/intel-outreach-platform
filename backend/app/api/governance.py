@@ -2,12 +2,17 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
-from app.mcp_servers.enrichment_quota import list_tenant_quotas, reset_monthly_quota
+from app.mcp_servers.enrichment_quota import (
+    list_tenant_quotas,
+    reset_monthly_quota,
+    resolve_connector_runtime,
+)
 from app.models.tables import (
     Category,
     CategoryGroupPermission,
@@ -31,6 +36,8 @@ from app.schemas.governance import (
     ExternalAPIAvailableOut,
     ExternalAPIConfigOut,
     ExternalAPIConfigUpsert,
+    ExternalAPIValidateRequest,
+    ExternalAPIValidateResponse,
     GroupMembershipUpdate,
     LIACreate,
     LIAOut,
@@ -423,6 +430,156 @@ async def list_permissions(
     ]
 
 
+@router.post("/external-apis/{connector}/validate", response_model=ExternalAPIValidateResponse)
+async def validate_external_api_key(
+    connector: str,
+    payload: ExternalAPIValidateRequest | None = None,
+    actor: ActorContext = Depends(require_roles("SUPERUSER")),
+    db: AsyncSession = Depends(get_db),
+) -> ExternalAPIValidateResponse:
+    """
+    Tests whether the stored (or provided unsaved) API key is valid and retrieves
+    vendor-reported credit availability using non-destructive account/health endpoints.
+    """
+    runtime = await resolve_connector_runtime(db, connector)
+    candidate_key = (
+        payload.api_token.strip()
+        if payload and payload.api_token and payload.api_token.strip()
+        else runtime.api_key
+    )
+    if not candidate_key:
+        return ExternalAPIValidateResponse(
+            connector=connector,
+            provider_type=runtime.provider_type,
+            valid=False,
+            message="No API token is configured or provided for this connector.",
+        )
+
+    valid = False
+    status_code: int | None = None
+    message = ""
+    vendor_plan: str | None = None
+    credits_remaining: int | None = None
+    credits_used: int | None = None
+    reset_date: str | None = None
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            if runtime.provider_type == "hunter":
+                resp = await client.get(
+                    "https://api.hunter.io/v2/account",
+                    headers={"X-API-KEY": candidate_key},
+                )
+                status_code = resp.status_code
+                if resp.status_code == 200:
+                    data = (resp.json() or {}).get("data") or {}
+                    valid = True
+                    vendor_plan = data.get("plan_name")
+                    reset_date = data.get("reset_date")
+                    reqs = data.get("requests") or {}
+                    pool = reqs.get("searches") or reqs.get("credits") or {}
+                    credits_remaining = pool.get("remaining")
+                    credits_used = pool.get("used")
+                    message = "Hunter.io API key is valid."
+                else:
+                    message = f"Hunter.io rejected key (HTTP {resp.status_code})."
+
+            elif runtime.provider_type == "apollo":
+                resp = await client.get(
+                    "https://api.apollo.io/api/v1/auth/health",
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-api-key": candidate_key,
+                    },
+                )
+                status_code = resp.status_code
+                if resp.status_code == 200:
+                    body = resp.json() or {}
+                    valid = bool(body.get("is_logged_in", True))
+                    message = (
+                        "Apollo.io API key authenticated (Apollo balance is viewed in Apollo Settings > Billing)."
+                        if valid
+                        else "Apollo.io returned is_logged_in=false."
+                    )
+                else:
+                    message = f"Apollo.io rejected key (HTTP {resp.status_code})."
+
+            elif runtime.provider_type == "pdl":
+                resp = await client.get(
+                    runtime.base_url or "https://api.peopledatalabs.com/v5/person/enrich",
+                    headers={"X-Api-Key": candidate_key},
+                    params={"profile": "linkedin.com/in/__antigravity_healthcheck_probe__"},
+                )
+                status_code = resp.status_code
+                rem_hdr = resp.headers.get("x-totallimit-remaining") or resp.headers.get(
+                    "X-TotalLimit-Remaining"
+                )
+                used_hdr = resp.headers.get("x-lifetime-used") or resp.headers.get(
+                    "X-Lifetime-Used"
+                )
+                if rem_hdr is not None and str(rem_hdr).isdigit():
+                    credits_remaining = int(rem_hdr)
+                if used_hdr is not None and str(used_hdr).isdigit():
+                    credits_used = int(used_hdr)
+
+                if resp.status_code in (200, 404):
+                    valid = True
+                    message = "People Data Labs API key is valid (0 credits spent on probe)."
+                elif resp.status_code == 402:
+                    valid = False
+                    message = "People Data Labs key is valid, but account has 0 credits remaining (HTTP 402)."
+                else:
+                    message = f"People Data Labs rejected key (HTTP {resp.status_code})."
+
+            else:
+                if not runtime.base_url:
+                    return ExternalAPIValidateResponse(
+                        connector=connector,
+                        provider_type=runtime.provider_type,
+                        valid=False,
+                        message="Custom connector has no Endpoint Base URL configured.",
+                    )
+                resp = await client.get(
+                    runtime.base_url,
+                    headers={"Authorization": f"Bearer {candidate_key}"},
+                )
+                status_code = resp.status_code
+                valid = resp.status_code < 400 or resp.status_code == 405
+                message = (
+                    f"Custom endpoint reachable and accepted token (HTTP {resp.status_code})."
+                    if valid
+                    else f"Custom endpoint returned HTTP {resp.status_code}."
+                )
+    except Exception as exc:
+        message = f"Validation request failed: {exc}"
+
+    await record_audit_event(
+        db,
+        action="SUPERUSER_EXTERNAL_API_VALIDATED",
+        actor_user_id=actor.user_id,
+        actor_role=actor.role,
+        resource_id=connector,
+        metadata={
+            "valid": valid,
+            "status_code": status_code,
+            "vendor_credits_remaining": credits_remaining,
+        },
+        client_ip=actor.client_ip,
+    )
+    await db.commit()
+    return ExternalAPIValidateResponse(
+        connector=connector,
+        provider_type=runtime.provider_type,
+        valid=valid,
+        status_code=status_code,
+        message=message,
+        vendor_plan=vendor_plan,
+        vendor_credits_remaining=credits_remaining,
+        vendor_credits_used=credits_used,
+        vendor_reset_date=reset_date,
+    )
+
+
 @router.put("/permissions", response_model=CategoryGroupPermissionOut)
 async def upsert_permission(
     payload: CategoryGroupPermissionUpsert,
@@ -687,6 +844,156 @@ async def list_lia(
     ]
 
 
+@router.post("/external-apis/{connector}/validate", response_model=ExternalAPIValidateResponse)
+async def validate_external_api_key(
+    connector: str,
+    payload: ExternalAPIValidateRequest | None = None,
+    actor: ActorContext = Depends(require_roles("SUPERUSER")),
+    db: AsyncSession = Depends(get_db),
+) -> ExternalAPIValidateResponse:
+    """
+    Tests whether the stored (or provided unsaved) API key is valid and retrieves
+    vendor-reported credit availability using non-destructive account/health endpoints.
+    """
+    runtime = await resolve_connector_runtime(db, connector)
+    candidate_key = (
+        payload.api_token.strip()
+        if payload and payload.api_token and payload.api_token.strip()
+        else runtime.api_key
+    )
+    if not candidate_key:
+        return ExternalAPIValidateResponse(
+            connector=connector,
+            provider_type=runtime.provider_type,
+            valid=False,
+            message="No API token is configured or provided for this connector.",
+        )
+
+    valid = False
+    status_code: int | None = None
+    message = ""
+    vendor_plan: str | None = None
+    credits_remaining: int | None = None
+    credits_used: int | None = None
+    reset_date: str | None = None
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            if runtime.provider_type == "hunter":
+                resp = await client.get(
+                    "https://api.hunter.io/v2/account",
+                    headers={"X-API-KEY": candidate_key},
+                )
+                status_code = resp.status_code
+                if resp.status_code == 200:
+                    data = (resp.json() or {}).get("data") or {}
+                    valid = True
+                    vendor_plan = data.get("plan_name")
+                    reset_date = data.get("reset_date")
+                    reqs = data.get("requests") or {}
+                    pool = reqs.get("searches") or reqs.get("credits") or {}
+                    credits_remaining = pool.get("remaining")
+                    credits_used = pool.get("used")
+                    message = "Hunter.io API key is valid."
+                else:
+                    message = f"Hunter.io rejected key (HTTP {resp.status_code})."
+
+            elif runtime.provider_type == "apollo":
+                resp = await client.get(
+                    "https://api.apollo.io/api/v1/auth/health",
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-api-key": candidate_key,
+                    },
+                )
+                status_code = resp.status_code
+                if resp.status_code == 200:
+                    body = resp.json() or {}
+                    valid = bool(body.get("is_logged_in", True))
+                    message = (
+                        "Apollo.io API key authenticated (Apollo balance is viewed in Apollo Settings > Billing)."
+                        if valid
+                        else "Apollo.io returned is_logged_in=false."
+                    )
+                else:
+                    message = f"Apollo.io rejected key (HTTP {resp.status_code})."
+
+            elif runtime.provider_type == "pdl":
+                resp = await client.get(
+                    runtime.base_url or "https://api.peopledatalabs.com/v5/person/enrich",
+                    headers={"X-Api-Key": candidate_key},
+                    params={"profile": "linkedin.com/in/__antigravity_healthcheck_probe__"},
+                )
+                status_code = resp.status_code
+                rem_hdr = resp.headers.get("x-totallimit-remaining") or resp.headers.get(
+                    "X-TotalLimit-Remaining"
+                )
+                used_hdr = resp.headers.get("x-lifetime-used") or resp.headers.get(
+                    "X-Lifetime-Used"
+                )
+                if rem_hdr is not None and str(rem_hdr).isdigit():
+                    credits_remaining = int(rem_hdr)
+                if used_hdr is not None and str(used_hdr).isdigit():
+                    credits_used = int(used_hdr)
+
+                if resp.status_code in (200, 404):
+                    valid = True
+                    message = "People Data Labs API key is valid (0 credits spent on probe)."
+                elif resp.status_code == 402:
+                    valid = False
+                    message = "People Data Labs key is valid, but account has 0 credits remaining (HTTP 402)."
+                else:
+                    message = f"People Data Labs rejected key (HTTP {resp.status_code})."
+
+            else:
+                if not runtime.base_url:
+                    return ExternalAPIValidateResponse(
+                        connector=connector,
+                        provider_type=runtime.provider_type,
+                        valid=False,
+                        message="Custom connector has no Endpoint Base URL configured.",
+                    )
+                resp = await client.get(
+                    runtime.base_url,
+                    headers={"Authorization": f"Bearer {candidate_key}"},
+                )
+                status_code = resp.status_code
+                valid = resp.status_code < 400 or resp.status_code == 405
+                message = (
+                    f"Custom endpoint reachable and accepted token (HTTP {resp.status_code})."
+                    if valid
+                    else f"Custom endpoint returned HTTP {resp.status_code}."
+                )
+    except Exception as exc:
+        message = f"Validation request failed: {exc}"
+
+    await record_audit_event(
+        db,
+        action="SUPERUSER_EXTERNAL_API_VALIDATED",
+        actor_user_id=actor.user_id,
+        actor_role=actor.role,
+        resource_id=connector,
+        metadata={
+            "valid": valid,
+            "status_code": status_code,
+            "vendor_credits_remaining": credits_remaining,
+        },
+        client_ip=actor.client_ip,
+    )
+    await db.commit()
+    return ExternalAPIValidateResponse(
+        connector=connector,
+        provider_type=runtime.provider_type,
+        valid=valid,
+        status_code=status_code,
+        message=message,
+        vendor_plan=vendor_plan,
+        vendor_credits_remaining=credits_remaining,
+        vendor_credits_used=credits_used,
+        vendor_reset_date=reset_date,
+    )
+
+
 @router.post("/lia", response_model=LIAOut, status_code=status.HTTP_201_CREATED)
 async def create_lia(
     payload: LIACreate,
@@ -890,3 +1197,153 @@ async def list_available_external_apis(
         )
         for r in rows
     ]
+
+
+@router.post("/external-apis/{connector}/validate", response_model=ExternalAPIValidateResponse)
+async def validate_external_api_key(
+    connector: str,
+    payload: ExternalAPIValidateRequest | None = None,
+    actor: ActorContext = Depends(require_roles("SUPERUSER")),
+    db: AsyncSession = Depends(get_db),
+) -> ExternalAPIValidateResponse:
+    """
+    Tests whether the stored (or provided unsaved) API key is valid and retrieves
+    vendor-reported credit availability using non-destructive account/health endpoints.
+    """
+    runtime = await resolve_connector_runtime(db, connector)
+    candidate_key = (
+        payload.api_token.strip()
+        if payload and payload.api_token and payload.api_token.strip()
+        else runtime.api_key
+    )
+    if not candidate_key:
+        return ExternalAPIValidateResponse(
+            connector=connector,
+            provider_type=runtime.provider_type,
+            valid=False,
+            message="No API token is configured or provided for this connector.",
+        )
+
+    valid = False
+    status_code: int | None = None
+    message = ""
+    vendor_plan: str | None = None
+    credits_remaining: int | None = None
+    credits_used: int | None = None
+    reset_date: str | None = None
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            if runtime.provider_type == "hunter":
+                resp = await client.get(
+                    "https://api.hunter.io/v2/account",
+                    headers={"X-API-KEY": candidate_key},
+                )
+                status_code = resp.status_code
+                if resp.status_code == 200:
+                    data = (resp.json() or {}).get("data") or {}
+                    valid = True
+                    vendor_plan = data.get("plan_name")
+                    reset_date = data.get("reset_date")
+                    reqs = data.get("requests") or {}
+                    pool = reqs.get("searches") or reqs.get("credits") or {}
+                    credits_remaining = pool.get("remaining")
+                    credits_used = pool.get("used")
+                    message = "Hunter.io API key is valid."
+                else:
+                    message = f"Hunter.io rejected key (HTTP {resp.status_code})."
+
+            elif runtime.provider_type == "apollo":
+                resp = await client.get(
+                    "https://api.apollo.io/api/v1/auth/health",
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-api-key": candidate_key,
+                    },
+                )
+                status_code = resp.status_code
+                if resp.status_code == 200:
+                    body = resp.json() or {}
+                    valid = bool(body.get("is_logged_in", True))
+                    message = (
+                        "Apollo.io API key authenticated (Apollo balance is viewed in Apollo Settings > Billing)."
+                        if valid
+                        else "Apollo.io returned is_logged_in=false."
+                    )
+                else:
+                    message = f"Apollo.io rejected key (HTTP {resp.status_code})."
+
+            elif runtime.provider_type == "pdl":
+                resp = await client.get(
+                    runtime.base_url or "https://api.peopledatalabs.com/v5/person/enrich",
+                    headers={"X-Api-Key": candidate_key},
+                    params={"profile": "linkedin.com/in/__antigravity_healthcheck_probe__"},
+                )
+                status_code = resp.status_code
+                rem_hdr = resp.headers.get("x-totallimit-remaining") or resp.headers.get(
+                    "X-TotalLimit-Remaining"
+                )
+                used_hdr = resp.headers.get("x-lifetime-used") or resp.headers.get(
+                    "X-Lifetime-Used"
+                )
+                if rem_hdr is not None and str(rem_hdr).isdigit():
+                    credits_remaining = int(rem_hdr)
+                if used_hdr is not None and str(used_hdr).isdigit():
+                    credits_used = int(used_hdr)
+
+                if resp.status_code in (200, 404):
+                    valid = True
+                    message = "People Data Labs API key is valid (0 credits spent on probe)."
+                elif resp.status_code == 402:
+                    valid = False
+                    message = "People Data Labs key is valid, but account has 0 credits remaining (HTTP 402)."
+                else:
+                    message = f"People Data Labs rejected key (HTTP {resp.status_code})."
+
+            else:
+                if not runtime.base_url:
+                    return ExternalAPIValidateResponse(
+                        connector=connector,
+                        provider_type=runtime.provider_type,
+                        valid=False,
+                        message="Custom connector has no Endpoint Base URL configured.",
+                    )
+                resp = await client.get(
+                    runtime.base_url,
+                    headers={"Authorization": f"Bearer {candidate_key}"},
+                )
+                status_code = resp.status_code
+                valid = resp.status_code < 400 or resp.status_code == 405
+                message = (
+                    f"Custom endpoint reachable and accepted token (HTTP {resp.status_code})."
+                    if valid
+                    else f"Custom endpoint returned HTTP {resp.status_code}."
+                )
+    except Exception as exc:
+        message = f"Validation request failed: {exc}"
+
+    await record_audit_event(
+        db,
+        action="SUPERUSER_EXTERNAL_API_VALIDATED",
+        actor_user_id=actor.user_id,
+        actor_role=actor.role,
+        resource_id=connector,
+        metadata={
+            "valid": valid,
+            "status_code": status_code,
+            "vendor_credits_remaining": credits_remaining,
+        },
+        client_ip=actor.client_ip,
+    )
+    await db.commit()
+    return ExternalAPIValidateResponse(
+        connector=connector,
+        provider_type=runtime.provider_type,
+        valid=valid,
+        status_code=status_code,
+        message=message,
+        vendor_plan=vendor_plan,
+        vendor_credits_remaining=credits_remaining,
+        vendor_credits_used=credits_used,
+        vendor_reset_date=reset_date,
+    )
