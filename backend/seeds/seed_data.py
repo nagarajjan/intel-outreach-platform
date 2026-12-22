@@ -24,6 +24,7 @@ from app.mcp_servers.schema_extractor import SchemaExtractorMCP
 from app.models.tables import (
     Category,
     CategoryGroupPermission,
+    EmailDispatchConfig,
     EntityTemplate,
     ExternalAPIConfig,
     LIAAssessment,
@@ -592,6 +593,48 @@ async def seed_all(db: AsyncSession) -> dict[str, Any]:
             is_enabled=True,
             is_default=False,
             notes="Free tier: 50 requests/month.",
+            updated_by=superuser.user_id,
+        ),
+    ])
+
+    # 12. Seed Email Dispatch Presets (Local Sandbox, thenewgeninfotech.com HostGator, Gmail)
+    db.add_all([
+        EmailDispatchConfig(
+            provider_preset="local_sandbox",
+            display_name="Local Sandbox Queue (No External Send)",
+            smtp_host="",
+            smtp_port=587,
+            smtp_sender="compliance-outreach@example.com",
+            use_tls=False,
+            use_ssl=False,
+            is_active=True,
+            notes="Safe local simulation mode; logs dispatches without sending external emails.",
+            updated_by=superuser.user_id,
+        ),
+        EmailDispatchConfig(
+            provider_preset="thenewgeninfotech",
+            display_name="thenewgeninfotech.com (HostGator SMTP)",
+            smtp_host="mail.thenewgeninfotech.com",
+            smtp_port=465,
+            smtp_sender="consulting@thenewgeninfotech.com",
+            smtp_username="consulting@thenewgeninfotech.com",
+            use_tls=False,
+            use_ssl=True,
+            is_active=False,
+            notes="HostGator cPanel mail: port 465 SSL (or 587 STARTTLS). Enter mailbox password & activate.",
+            updated_by=superuser.user_id,
+        ),
+        EmailDispatchConfig(
+            provider_preset="gmail",
+            display_name="Gmail SMTP (App Password)",
+            smtp_host="smtp.gmail.com",
+            smtp_port=587,
+            smtp_sender="",
+            smtp_username="",
+            use_tls=True,
+            use_ssl=False,
+            is_active=False,
+            notes="Requires Google 2-Step Verification + 16-char App Password.",
             updated_by=superuser.user_id,
         ),
     ])

@@ -338,6 +338,24 @@ CREATE TABLE IF NOT EXISTS external_api_configs (
     updated_at_utc          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS email_dispatch_configs (
+    config_id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    provider_preset         TEXT NOT NULL UNIQUE, -- local_sandbox | thenewgeninfotech | gmail | custom_smtp | resend
+    display_name            TEXT NOT NULL,
+    smtp_host               TEXT NOT NULL DEFAULT '',
+    smtp_port               INTEGER NOT NULL DEFAULT 587,
+    smtp_sender             TEXT NOT NULL DEFAULT '',
+    smtp_username           TEXT NOT NULL DEFAULT '',
+    encrypted_password_b64  TEXT,
+    password_masked         TEXT NOT NULL DEFAULT '',
+    use_tls                 BOOLEAN NOT NULL DEFAULT TRUE,
+    use_ssl                 BOOLEAN NOT NULL DEFAULT FALSE,
+    is_active               BOOLEAN NOT NULL DEFAULT FALSE,
+    notes                   TEXT NOT NULL DEFAULT '',
+    updated_by              UUID REFERENCES users(user_id),
+    updated_at_utc          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- ----------------------------------------------------------------------------
 -- 9. Immutable Hash-Chained Audit Logs (Append-Only + Trigger Guard)
 -- ----------------------------------------------------------------------------

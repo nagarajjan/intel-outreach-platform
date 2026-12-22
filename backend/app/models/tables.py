@@ -482,6 +482,28 @@ class ExternalAPIConfig(Base):
     updated_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
+class EmailDispatchConfig(Base):
+    __tablename__ = "email_dispatch_configs"
+
+    config_id: Mapped[str] = mapped_column(PortableUUID(), primary_key=True, default=new_uuid)
+    provider_preset: Mapped[str] = mapped_column(String(60), unique=True, nullable=False)
+    display_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    smtp_host: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    smtp_port: Mapped[int] = mapped_column(Integer, default=587, nullable=False)
+    smtp_sender: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    smtp_username: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    encrypted_password_b64: Mapped[str | None] = mapped_column(Text, nullable=True)
+    password_masked: Mapped[str] = mapped_column(String(80), default="", nullable=False)
+    use_tls: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    use_ssl: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    updated_by: Mapped[str | None] = mapped_column(
+        PortableUUID(), ForeignKey("users.user_id"), nullable=True
+    )
+    updated_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
 class AuditLog(Base):
     __tablename__ = "audit_logs"
 

@@ -226,7 +226,7 @@ The platform separates **Deployment/Infrastructure Configuration** (`.env` / `Se
 | `ENRICHMENT_SUBSCRIPTION_TIER` | `FREE` | `FREE` (enforces monthly reset caps) or `PAID` (switches to paid tier / unlimited) |
 | `PDL_MONTHLY_FREE_LIMIT` / `APOLLO_MONTHLY_FREE_LIMIT` / `HUNTER_MONTHLY_FREE_LIMIT` | `100` / `75` / `50` | Monthly per-tenant credit caps in `FREE` mode (resets automatically every UTC month `YYYY-MM`) |
 | `ENRICHMENT_PAID_MONTHLY_LIMIT` | `0` | Monthly cap in `PAID` mode (`0` = unlimited / vendor-billed) |
-| `RESEND_API_KEY` / `SMTP_HOST` / `SMTP_PORT` / `SMTP_SENDER` | `""` / `587` | Direct email dispatch providers when n8n webhook is not set |
+| `RESEND_API_KEY` / `SMTP_HOST` / `SMTP_PORT` / `SMTP_SENDER` / `SMTP_USERNAME` / `SMTP_PASSWORD` / `SMTP_USE_TLS` / `SMTP_USE_SSL` | `""` / `587` | Direct email dispatch providers (supports HostGator cPanel SMTP, Gmail App Password SMTP, or Resend) |
 | `NEXT_PUBLIC_API_URL` | `http://127.0.0.1:8555/api/v1` | Frontend build/runtime API base URL (`frontend/.env.local`) |
 
 ---
@@ -278,3 +278,9 @@ Register new entity types at runtime without database migrations or code edits:
 - **Category Playbooks (`POST /api/v1/rag/documents`):** Teams with `can_manage_category_kb` dynamically upload ICP briefs and messaging playbooks scoped to a single `category_id`.
 - **Suppression / DNC List (`POST /api/v1/governance/suppression`):** Client Admins add hashed opt-out identifiers (`email`, `phone`, `linkedin`) that immediately block drafting and pre-send dispatch.
 - **GDPR LIA Assessments (`POST /api/v1/governance/lia`):** Client Admins dynamically configure active Legitimate Interest Assessments and `retention_days` (1–730 days) per `category_id`.
+- **Email Dispatch Provider Registry & Live SMTP Testing (`GET/PUT /api/v1/governance/email-configs`, `POST /api/v1/governance/email-configs/{provider_preset}/test`):** `SUPERUSER` and `CLIENT_ADMIN` can dynamically switch at runtime without restarting between:
+  - `local_sandbox`: Safe in-DB local audit queue (`local-sandbox-queue`) for testing without sending real emails (or `.env` fallback if configured).
+  - `thenewgeninfotech`: HostGator / cPanel SSL SMTP (`mail.thenewgeninfotech.com`, port `465`, `smtp_use_ssl: true`, `consulting@thenewgeninfotech.com`).
+  - `gmail`: Gmail STARTTLS SMTP (`smtp.gmail.com`, port `587`, `smtp_use_tls: true`, 16-char Google App Password).
+  - `custom_smtp` / `resend`: Custom authenticated SMTP or Resend HTTP API.
+  - Passwords and API keys are encrypted at rest with AES-256-GCM (`MASTER_KEK_B64`), never returned in plaintext, and tested live via SMTP `noop()` / `send_message()` or Resend API check.

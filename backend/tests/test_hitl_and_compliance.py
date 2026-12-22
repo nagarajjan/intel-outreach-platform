@@ -620,3 +620,265 @@ async def test_superuser_validate_api_key_and_vendor_balance(
     assert a_bad.status_code == 200
     assert a_bad.json()["valid"] is False
     assert a_bad.json()["status_code"] == 401
+
+
+@pytest.mark.asyncio
+async def test_authenticated_smtp_dispatch_hostgator_or_gmail(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import smtplib
+    from app.config import get_settings
+
+    events: dict[str, object] = {"tls": False, "login": None, "sent": False}
+
+    class _FakeSMTP:
+        def __init__(self, host: str, port: int, timeout: int = 15) -> None:
+            events["host"] = host
+            events["port"] = port
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def starttls(self) -> None:
+            events["tls"] = True
+
+        def login(self, user: str, pwd: str) -> None:
+            events["login"] = (user, pwd)
+
+        def send_message(self, msg) -> None:
+            events["sent"] = True
+            events["from"] = msg["From"]
+            events["to"] = msg["To"]
+
+    monkeypatch.setattr(smtplib, "SMTP", _FakeSMTP)
+    settings = get_settings()
+    monkeypatch.setattr(settings, "n8n_dispatch_webhook_url", "")
+    monkeypatch.setattr(settings, "resend_api_key", "")
+    monkeypatch.setattr(settings, "smtp_host", "mail.thenewgeninfotech.com")
+    monkeypatch.setattr(settings, "smtp_port", 587)
+    monkeypatch.setattr(settings, "smtp_sender", "consulting@thenewgeninfotech.com")
+    monkeypatch.setattr(settings, "smtp_username", "consulting@thenewgeninfotech.com")
+    monkeypatch.setattr(settings, "smtp_password", "test-smtp-pass")
+    monkeypatch.setattr(settings, "smtp_use_tls", True)
+    monkeypatch.setattr(settings, "smtp_use_ssl", False)
+
+    draft_row = (
+        await db_session.execute(select(OutreachDraft).where(OutreachDraft.status == "PENDING_APPROVAL"))
+    ).scalars().first()
+    assert draft_row is not None
+
+    approval_tok, _ = mint_hitl_approval_token(
+        draft_id=draft_row.draft_id,
+        tenant_id=draft_row.tenant_id,
+        category_id=draft_row.category_id,
+        approver_user_id="approver",
+    )
+    ctx = SignedMCPContext(
+        tenant_id=draft_row.tenant_id,
+        user_id="approver",
+        actor_role="APPROVER",
+        permitted_category_ids=[draft_row.category_id],
+        signature=sign_mcp_context(
+            {
+                "tenant_id": draft_row.tenant_id,
+                "user_id": "approver",
+                "actor_role": "APPROVER",
+                "permitted_category_ids": [draft_row.category_id],
+            }
+        ),
+    )
+
+    res = await OutreachDispatcherMCP.dispatch(db_session, ctx, draft=draft_row, approval_token=approval_tok)
+    assert res["delivery_mode"] == "smtp"
+    assert events["host"] == "mail.thenewgeninfotech.com"
+    assert events["tls"] is True
+    assert events["login"] == ("consulting@thenewgeninfotech.com", "test-smtp-pass")
+    assert events["from"] == "consulting@thenewgeninfotech.com"
+    assert events["sent"] is True
+
+
+@pytest.mark.asyncio
+async def test_configure_and_test_email_providers_local_hostgator_gmail(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch
+) -> None:
+    """Verify Superuser/Admin can configure Local Sandbox, HostGator (thenewgeninfotech.com), and Gmail, test them, and dispatch via active config."""
+    import smtplib
+    from app.config import get_settings
+
+    su_headers, _ = await login_as(client, "superuser@antigravity.local")
+
+    # 1. List seeded email provider presets
+    list_resp = await client.get("/api/v1/governance/email-configs", headers=su_headers)
+    assert list_resp.status_code == 200, list_resp.text
+    presets = {item["provider_preset"]: item for item in list_resp.json()}
+    assert {"local_sandbox", "thenewgeninfotech", "gmail"} <= set(presets.keys())
+    assert presets["local_sandbox"]["is_active"] is True
+
+    # 2. Test Local Sandbox preset directly
+    local_test = await client.post(
+        "/api/v1/governance/email-configs/local_sandbox/test",
+        headers=su_headers,
+        json={"test_recipient": "verify@thenewgeninfotech.com"},
+    )
+    assert local_test.status_code == 200, local_test.text
+    lt_data = local_test.json()
+    assert lt_data["valid"] is True
+    assert lt_data["delivery_mode"] == "local-sandbox-queue"
+
+    # 3. Mock smtplib.SMTP_SSL (HostGator port 465) and SMTP (Gmail port 587)
+    smtp_events: list[dict] = []
+
+    class FakeSSLSMTP:
+        def __init__(self, host, port, timeout=15):
+            self.rec = {"mode": "ssl", "host": host, "port": port, "sent": False}
+            smtp_events.append(self.rec)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def noop(self):
+            self.rec["noop"] = True
+            return (250, b"OK")
+
+        def login(self, user, pwd):
+            self.rec["login"] = (user, pwd)
+
+        def send_message(self, msg):
+            self.rec["sent"] = True
+            self.rec["from"] = msg["From"]
+            self.rec["to"] = msg["To"]
+
+    class FakeSTARTTLSSMTP:
+        def __init__(self, host, port, timeout=15):
+            self.rec = {"mode": "starttls", "host": host, "port": port, "tls": False, "sent": False}
+            smtp_events.append(self.rec)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def starttls(self):
+            self.rec["tls"] = True
+
+        def noop(self):
+            self.rec["noop"] = True
+            return (250, b"OK")
+
+        def login(self, user, pwd):
+            self.rec["login"] = (user, pwd)
+
+        def send_message(self, msg):
+            self.rec["sent"] = True
+            self.rec["from"] = msg["From"]
+            self.rec["to"] = msg["To"]
+
+    monkeypatch.setattr(smtplib, "SMTP_SSL", FakeSSLSMTP)
+    monkeypatch.setattr(smtplib, "SMTP", FakeSTARTTLSSMTP)
+
+    # 4. Configure and activate HostGator (thenewgeninfotech.com)
+    put_hg = await client.put(
+        "/api/v1/governance/email-configs/thenewgeninfotech",
+        headers=su_headers,
+        json={
+            "display_name": "thenewgeninfotech.com (HostGator)",
+            "smtp_host": "mail.thenewgeninfotech.com",
+            "smtp_port": 465,
+            "smtp_sender": "consulting@thenewgeninfotech.com",
+            "smtp_username": "consulting@thenewgeninfotech.com",
+            "smtp_password": "hg-secret-pass",
+            "use_tls": False,
+            "use_ssl": True,
+            "is_active": True,
+            "notes": "HostGator SSL 465",
+        },
+    )
+    assert put_hg.status_code == 200, put_hg.text
+    hg_cfg = put_hg.json()
+    assert hg_cfg["has_password"] is True
+    assert hg_cfg["is_active"] is True
+    assert "hg-secret-pass" not in put_hg.text
+
+    # Send test email through HostGator preset
+    hg_test = await client.post(
+        "/api/v1/governance/email-configs/thenewgeninfotech/test",
+        headers=su_headers,
+        json={"test_recipient": "verify@thenewgeninfotech.com"},
+    )
+    assert hg_test.status_code == 200, hg_test.text
+    hg_test_data = hg_test.json()
+    assert hg_test_data["valid"] is True
+    assert hg_test_data["test_email_sent"] is True
+    assert smtp_events[-1]["mode"] == "ssl"
+    assert smtp_events[-1]["host"] == "mail.thenewgeninfotech.com"
+    assert smtp_events[-1]["port"] == 465
+    assert smtp_events[-1]["login"] == ("consulting@thenewgeninfotech.com", "hg-secret-pass")
+    assert smtp_events[-1]["to"] == "verify@thenewgeninfotech.com"
+
+    # 5. Verify OutreachDispatcherMCP uses the active HostGator DB config for real outreach dispatch
+    app_settings = get_settings()
+    monkeypatch.setattr(app_settings, "n8n_dispatch_webhook_url", "")
+    draft_row = (
+        await db_session.execute(
+            select(OutreachDraft).where(
+                OutreachDraft.status == "PENDING_APPROVAL",
+                OutreachDraft.channel == "email",
+            )
+        )
+    ).scalars().first()
+    assert draft_row is not None
+    draft_row.status = "APPROVED"
+    await db_session.flush()
+    tok, _ = mint_hitl_approval_token(
+        draft_id=draft_row.draft_id,
+        tenant_id=draft_row.tenant_id,
+        category_id=draft_row.category_id,
+        approver_user_id="approver",
+    )
+    ctx = SignedMCPContext(
+        tenant_id=draft_row.tenant_id,
+        user_id="approver",
+        actor_role="APPROVER",
+        permitted_category_ids=[draft_row.category_id],
+        signature=sign_mcp_context(
+            {
+                "tenant_id": draft_row.tenant_id,
+                "user_id": "approver",
+                "actor_role": "APPROVER",
+                "permitted_category_ids": [draft_row.category_id],
+            }
+        ),
+    )
+    disp_res = await OutreachDispatcherMCP.dispatch(db_session, ctx, draft=draft_row, approval_token=tok)
+    assert disp_res["delivery_mode"] == "smtp:thenewgeninfotech"
+    assert smtp_events[-1]["sent"] is True
+    assert smtp_events[-1]["from"] == "consulting@thenewgeninfotech.com"
+
+    # 6. Configure and test Gmail STARTTLS preset without storing password in plaintext
+    gmail_test = await client.post(
+        "/api/v1/governance/email-configs/gmail/test",
+        headers=su_headers,
+        json={
+            "smtp_host": "smtp.gmail.com",
+            "smtp_port": 587,
+            "smtp_sender": "myteam@gmail.com",
+            "smtp_username": "myteam@gmail.com",
+            "smtp_password": "abcd-efgh-ijkl-mnop",
+            "use_tls": True,
+            "use_ssl": False,
+            "test_recipient": "check@gmail.com",
+        },
+    )
+    assert gmail_test.status_code == 200, gmail_test.text
+    assert gmail_test.json()["valid"] is True
+    assert gmail_test.json()["test_email_sent"] is True
+    assert smtp_events[-1]["mode"] == "starttls"
+    assert smtp_events[-1]["tls"] is True
+    assert smtp_events[-1]["login"] == ("myteam@gmail.com", "abcd-efgh-ijkl-mnop")

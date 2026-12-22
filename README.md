@@ -14,10 +14,12 @@ A multi-tenant, compliance-first Intelligence & Outreach Automation Platform fea
 
 ## Quick Start
 
-### Option 1: One-Click Local Windows Launcher (SQLite + `.venv` + Next.js)
+### Option 1: One-Click Unified Windows Launcher (`run-platform.bat`)
+Double-click `run-platform.bat` for an interactive menu (Docker, Docker+n8n, Local Dev, Tests, Stop, Reset), or pass an argument directly:
 ```powershell
-.\start-platform.bat --reseed   # first run or clean DB reset
-.\start-platform.bat            # subsequent runs
+.\run-platform.bat docker   # build & start full Docker stack
+.\run-platform.bat local    # start local SQLite + .venv + Next.js (use 'reseed' for clean DB)
+.\run-platform.bat test     # run npx tsc --noEmit + pytest -v
 ```
 Open `http://localhost:3555/login` (API Swagger at `http://127.0.0.1:8555/docs`).
 

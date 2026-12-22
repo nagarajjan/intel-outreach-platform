@@ -182,3 +182,57 @@ class ExternalAPIValidateResponse(BaseModel):
     vendor_credits_remaining: int | None = None
     vendor_credits_used: int | None = None
     vendor_reset_date: str | None = None
+
+
+EmailProviderPreset = Literal[
+    "local_sandbox", "thenewgeninfotech", "gmail", "custom_smtp", "resend"
+]
+
+
+class EmailDispatchConfigUpsert(BaseModel):
+    display_name: str = Field(min_length=2, max_length=200)
+    smtp_host: str = ""
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_sender: str = ""
+    smtp_username: str = ""
+    smtp_password: str | None = None  # Omit/blank to keep existing encrypted password/key
+    use_tls: bool = True
+    use_ssl: bool = False
+    is_active: bool = True
+    notes: str = ""
+
+
+class EmailDispatchConfigOut(BaseModel):
+    config_id: str
+    provider_preset: str
+    display_name: str
+    smtp_host: str
+    smtp_port: int
+    smtp_sender: str
+    smtp_username: str
+    has_password: bool
+    password_masked: str
+    use_tls: bool
+    use_ssl: bool
+    is_active: bool
+    notes: str
+    updated_at_utc: datetime
+
+
+class EmailDispatchTestRequest(BaseModel):
+    smtp_host: str | None = None
+    smtp_port: int | None = None
+    smtp_sender: str | None = None
+    smtp_username: str | None = None
+    smtp_password: str | None = None  # Optional unsaved password/key to test before saving
+    use_tls: bool | None = None
+    use_ssl: bool | None = None
+    test_recipient: str | None = None  # Optional: send a live test email if provided
+
+
+class EmailDispatchTestResponse(BaseModel):
+    provider_preset: str
+    valid: bool
+    delivery_mode: str
+    message: str
+    test_email_sent: bool = False

@@ -13,9 +13,11 @@ from app.mcp_servers.enrichment_quota import (
     reset_monthly_quota,
     resolve_connector_runtime,
 )
+from app.mcp_servers.outreach_dispatcher import send_smtp_message, verify_smtp_connection
 from app.models.tables import (
     Category,
     CategoryGroupPermission,
+    EmailDispatchConfig,
     EntityTemplate,
     ExternalAPIConfig,
     LIAAssessment,
@@ -31,6 +33,10 @@ from app.schemas.governance import (
     CategoryGroupPermissionUpsert,
     CategoryOut,
     CategoryUpdate,
+    EmailDispatchConfigOut,
+    EmailDispatchConfigUpsert,
+    EmailDispatchTestRequest,
+    EmailDispatchTestResponse,
     EntityTemplateCreate,
     EntityTemplateOut,
     ExternalAPIAvailableOut,
@@ -48,7 +54,12 @@ from app.schemas.governance import (
 )
 from app.security.audit import record_audit_event
 from app.security.rbac_gbac import ActorContext, get_current_actor, require_roles
-from app.security.vault import encrypt_platform_secret, hash_identifier, mask_secret_token
+from app.security.vault import (
+    decrypt_platform_secret,
+    encrypt_platform_secret,
+    hash_identifier,
+    mask_secret_token,
+)
 
 router = APIRouter(prefix="/governance", tags=["Governance & Schema Registry"])
 
@@ -443,7 +454,7 @@ async def validate_external_api_key(
     """
     runtime = await resolve_connector_runtime(db, connector)
     candidate_key = (
-        payload.api_token.strip()
+        payload.api_token.strip().strip('"').strip("'")
         if payload and payload.api_token and payload.api_token.strip()
         else runtime.api_key
     )
@@ -482,7 +493,18 @@ async def validate_external_api_key(
                     credits_used = pool.get("used")
                     message = "Hunter.io API key is valid."
                 else:
-                    message = f"Hunter.io rejected key (HTTP {resp.status_code})."
+                    detail = ""
+                    try:
+                        errs = (resp.json() or {}).get("errors") or []
+                        if errs and isinstance(errs, list):
+                            detail = errs[0].get("details", "")
+                    except Exception:
+                        detail = ""
+                    message = (
+                        f"Hunter.io rejected key (HTTP {resp.status_code}): {detail}"
+                        if detail
+                        else f"Hunter.io rejected key (HTTP {resp.status_code})."
+                    )
 
             elif runtime.provider_type == "apollo":
                 resp = await client.get(
@@ -577,6 +599,304 @@ async def validate_external_api_key(
         vendor_credits_remaining=credits_remaining,
         vendor_credits_used=credits_used,
         vendor_reset_date=reset_date,
+    )
+
+
+# ----------------------------------------------------------------------------
+# Email Dispatch Configuration & Testing (Local / thenewgeninfotech / Gmail)
+# ----------------------------------------------------------------------------
+def _serialize_email_cfg(row: EmailDispatchConfig) -> EmailDispatchConfigOut:
+    return EmailDispatchConfigOut(
+        config_id=row.config_id,
+        provider_preset=row.provider_preset,
+        display_name=row.display_name,
+        smtp_host=row.smtp_host,
+        smtp_port=row.smtp_port,
+        smtp_sender=row.smtp_sender,
+        smtp_username=row.smtp_username,
+        has_password=bool(row.encrypted_password_b64),
+        password_masked=row.password_masked,
+        use_tls=row.use_tls,
+        use_ssl=row.use_ssl,
+        is_active=row.is_active,
+        notes=row.notes,
+        updated_at_utc=row.updated_at_utc,
+    )
+
+
+async def _ensure_email_presets(db: AsyncSession) -> list[EmailDispatchConfig]:
+    rows = (
+        await db.execute(
+            select(EmailDispatchConfig).order_by(EmailDispatchConfig.provider_preset.asc())
+        )
+    ).scalars().all()
+    if rows:
+        return list(rows)
+    defaults = [
+        EmailDispatchConfig(
+            provider_preset="local_sandbox",
+            display_name="Local Sandbox Queue (No External Send)",
+            smtp_host="",
+            smtp_port=587,
+            smtp_sender="compliance-outreach@example.com",
+            use_tls=False,
+            use_ssl=False,
+            is_active=True,
+            notes="Safe local simulation mode; logs dispatches without sending external emails.",
+        ),
+        EmailDispatchConfig(
+            provider_preset="thenewgeninfotech",
+            display_name="thenewgeninfotech.com (HostGator SMTP)",
+            smtp_host="mail.thenewgeninfotech.com",
+            smtp_port=465,
+            smtp_sender="consulting@thenewgeninfotech.com",
+            smtp_username="consulting@thenewgeninfotech.com",
+            use_tls=False,
+            use_ssl=True,
+            is_active=False,
+            notes="HostGator cPanel mail: port 465 SSL (or 587 STARTTLS). Enter mailbox password & activate.",
+        ),
+        EmailDispatchConfig(
+            provider_preset="gmail",
+            display_name="Gmail SMTP (App Password)",
+            smtp_host="smtp.gmail.com",
+            smtp_port=587,
+            smtp_sender="",
+            smtp_username="",
+            use_tls=True,
+            use_ssl=False,
+            is_active=False,
+            notes="Requires Google 2-Step Verification + 16-char App Password.",
+        ),
+    ]
+    db.add_all(defaults)
+    await db.commit()
+    return defaults
+
+
+@router.get("/email-configs", response_model=list[EmailDispatchConfigOut])
+async def list_email_configs(
+    _actor: ActorContext = Depends(require_roles("SUPERUSER", "CLIENT_ADMIN")),
+    db: AsyncSession = Depends(get_db),
+) -> list[EmailDispatchConfigOut]:
+    rows = await _ensure_email_presets(db)
+    return [_serialize_email_cfg(r) for r in rows]
+
+
+@router.put("/email-configs/{provider_preset}", response_model=EmailDispatchConfigOut)
+async def upsert_email_config(
+    provider_preset: str,
+    payload: EmailDispatchConfigUpsert,
+    actor: ActorContext = Depends(require_roles("SUPERUSER", "CLIENT_ADMIN")),
+    db: AsyncSession = Depends(get_db),
+) -> EmailDispatchConfigOut:
+    await _ensure_email_presets(db)
+    if payload.is_active:
+        others = (
+            await db.execute(
+                select(EmailDispatchConfig).where(
+                    EmailDispatchConfig.provider_preset != provider_preset
+                )
+            )
+        ).scalars().all()
+        for o in others:
+            o.is_active = False
+
+    row = (
+        await db.execute(
+            select(EmailDispatchConfig).where(
+                EmailDispatchConfig.provider_preset == provider_preset
+            )
+        )
+    ).scalar_one_or_none()
+    now = datetime.now(timezone.utc)
+    if row is None:
+        row = EmailDispatchConfig(
+            provider_preset=provider_preset, display_name=payload.display_name
+        )
+        db.add(row)
+
+    row.display_name = payload.display_name
+    row.smtp_host = payload.smtp_host.strip()
+    row.smtp_port = payload.smtp_port
+    row.smtp_sender = payload.smtp_sender.strip()
+    row.smtp_username = payload.smtp_username.strip()
+    row.use_tls = payload.use_tls
+    row.use_ssl = payload.use_ssl
+    row.is_active = payload.is_active
+    row.notes = payload.notes
+    row.updated_by = actor.user_id
+    row.updated_at_utc = now
+
+    if payload.smtp_password is not None and payload.smtp_password.strip():
+        clean_pw = payload.smtp_password.strip()
+        row.encrypted_password_b64 = encrypt_platform_secret(clean_pw)
+        row.password_masked = mask_secret_token(clean_pw)
+
+    await db.flush()
+    await record_audit_event(
+        db,
+        action="EMAIL_DISPATCH_CONFIGURED",
+        actor_user_id=actor.user_id,
+        actor_role=actor.role,
+        resource_id=provider_preset,
+        metadata={
+            "smtp_host": row.smtp_host,
+            "smtp_port": row.smtp_port,
+            "smtp_sender": row.smtp_sender,
+            "is_active": row.is_active,
+            "password_updated": bool(payload.smtp_password and payload.smtp_password.strip()),
+        },
+        client_ip=actor.client_ip,
+    )
+    await db.commit()
+    return _serialize_email_cfg(row)
+
+
+@router.post("/email-configs/{provider_preset}/test", response_model=EmailDispatchTestResponse)
+async def test_email_config(
+    provider_preset: str,
+    payload: EmailDispatchTestRequest | None = None,
+    actor: ActorContext = Depends(require_roles("SUPERUSER", "CLIENT_ADMIN")),
+    db: AsyncSession = Depends(get_db),
+) -> EmailDispatchTestResponse:
+    await _ensure_email_presets(db)
+    row = (
+        await db.execute(
+            select(EmailDispatchConfig).where(
+                EmailDispatchConfig.provider_preset == provider_preset
+            )
+        )
+    ).scalar_one_or_none()
+
+    if provider_preset == "local_sandbox":
+        await record_audit_event(
+            db,
+            action="EMAIL_DISPATCH_TESTED",
+            actor_user_id=actor.user_id,
+            actor_role=actor.role,
+            resource_id=provider_preset,
+            metadata={"valid": True, "delivery_mode": "local-sandbox-queue"},
+            client_ip=actor.client_ip,
+        )
+        await db.commit()
+        return EmailDispatchTestResponse(
+            provider_preset=provider_preset,
+            valid=True,
+            delivery_mode="local-sandbox-queue",
+            message="Local Sandbox Queue is ready (simulates dispatch without sending external emails).",
+            test_email_sent=False,
+        )
+
+    host = ((payload.smtp_host if payload and payload.smtp_host is not None else None) or (row.smtp_host if row else "")).strip()
+    port = (payload.smtp_port if payload and payload.smtp_port is not None else None) or (row.smtp_port if row else 587)
+    sender = ((payload.smtp_sender if payload and payload.smtp_sender is not None else None) or (row.smtp_sender if row else "")).strip()
+    username = ((payload.smtp_username if payload and payload.smtp_username is not None else None) or (row.smtp_username if row else "")).strip()
+    use_tls = payload.use_tls if (payload and payload.use_tls is not None) else (row.use_tls if row else True)
+    use_ssl = payload.use_ssl if (payload and payload.use_ssl is not None) else (row.use_ssl if row else False)
+
+    saved_secret = (
+        decrypt_platform_secret(row.encrypted_password_b64)
+        if row and row.encrypted_password_b64
+        else ""
+    )
+    secret = (
+        payload.smtp_password.strip()
+        if payload and payload.smtp_password and payload.smtp_password.strip()
+        else saved_secret
+    )
+    recipient = payload.test_recipient.strip() if payload and payload.test_recipient else ""
+
+    valid = False
+    test_sent = False
+    delivery_mode = f"smtp:{provider_preset}"
+    message = ""
+
+    if provider_preset == "resend":
+        delivery_mode = "resend"
+        if not secret:
+            message = "Resend API key is missing."
+        elif not recipient:
+            valid = True
+            message = "Resend API key is configured. Enter a Test Recipient Email to send a test email."
+        else:
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    resp = await client.post(
+                        "https://api.resend.com/emails",
+                        headers={"Authorization": f"Bearer {secret}"},
+                        json={
+                            "from": sender or "compliance-outreach@example.com",
+                            "to": [recipient],
+                            "subject": "Antigravity Platform — Resend Test Email",
+                            "text": "Your Resend email configuration is verified.",
+                        },
+                    )
+                    resp.raise_for_status()
+                valid = True
+                test_sent = True
+                message = f"Resend test email sent to {recipient}."
+            except Exception as exc:
+                message = f"Resend test failed: {exc}"
+    else:
+        if not host:
+            message = "SMTP Host is required (e.g. mail.thenewgeninfotech.com or smtp.gmail.com)."
+        else:
+            try:
+                if recipient:
+                    send_smtp_message(
+                        host=host,
+                        port=port,
+                        sender=sender or username,
+                        recipient=recipient,
+                        subject="Antigravity Platform — SMTP Configuration Test",
+                        body=(
+                            f"Hello,\n\nThis is a verified test email from '{provider_preset}' "
+                            f"({host}:{port}, sender={sender or username})."
+                        ),
+                        username=username,
+                        password=secret,
+                        use_tls=use_tls,
+                        use_ssl=use_ssl,
+                    )
+                    valid = True
+                    test_sent = True
+                    message = f"SMTP login succeeded and test email sent to {recipient} via {host}:{port}."
+                else:
+                    verify_smtp_connection(
+                        host=host,
+                        port=port,
+                        username=username,
+                        password=secret,
+                        use_tls=use_tls,
+                        use_ssl=use_ssl,
+                    )
+                    valid = True
+                    message = f"SMTP connection & login verified against {host}:{port} ({username})."
+            except Exception as exc:
+                message = f"SMTP test failed ({host}:{port}): {exc}"
+
+    await record_audit_event(
+        db,
+        action="EMAIL_DISPATCH_TESTED",
+        actor_user_id=actor.user_id,
+        actor_role=actor.role,
+        resource_id=provider_preset,
+        metadata={
+            "valid": valid,
+            "delivery_mode": delivery_mode,
+            "test_email_sent": test_sent,
+            "smtp_host": host,
+        },
+        client_ip=actor.client_ip,
+    )
+    await db.commit()
+    return EmailDispatchTestResponse(
+        provider_preset=provider_preset,
+        valid=valid,
+        delivery_mode=delivery_mode,
+        message=message,
+        test_email_sent=test_sent,
     )
 
 
@@ -857,7 +1177,7 @@ async def validate_external_api_key(
     """
     runtime = await resolve_connector_runtime(db, connector)
     candidate_key = (
-        payload.api_token.strip()
+        payload.api_token.strip().strip('"').strip("'")
         if payload and payload.api_token and payload.api_token.strip()
         else runtime.api_key
     )
@@ -896,7 +1216,18 @@ async def validate_external_api_key(
                     credits_used = pool.get("used")
                     message = "Hunter.io API key is valid."
                 else:
-                    message = f"Hunter.io rejected key (HTTP {resp.status_code})."
+                    detail = ""
+                    try:
+                        errs = (resp.json() or {}).get("errors") or []
+                        if errs and isinstance(errs, list):
+                            detail = errs[0].get("details", "")
+                    except Exception:
+                        detail = ""
+                    message = (
+                        f"Hunter.io rejected key (HTTP {resp.status_code}): {detail}"
+                        if detail
+                        else f"Hunter.io rejected key (HTTP {resp.status_code})."
+                    )
 
             elif runtime.provider_type == "apollo":
                 resp = await client.get(
@@ -991,6 +1322,304 @@ async def validate_external_api_key(
         vendor_credits_remaining=credits_remaining,
         vendor_credits_used=credits_used,
         vendor_reset_date=reset_date,
+    )
+
+
+# ----------------------------------------------------------------------------
+# Email Dispatch Configuration & Testing (Local / thenewgeninfotech / Gmail)
+# ----------------------------------------------------------------------------
+def _serialize_email_cfg(row: EmailDispatchConfig) -> EmailDispatchConfigOut:
+    return EmailDispatchConfigOut(
+        config_id=row.config_id,
+        provider_preset=row.provider_preset,
+        display_name=row.display_name,
+        smtp_host=row.smtp_host,
+        smtp_port=row.smtp_port,
+        smtp_sender=row.smtp_sender,
+        smtp_username=row.smtp_username,
+        has_password=bool(row.encrypted_password_b64),
+        password_masked=row.password_masked,
+        use_tls=row.use_tls,
+        use_ssl=row.use_ssl,
+        is_active=row.is_active,
+        notes=row.notes,
+        updated_at_utc=row.updated_at_utc,
+    )
+
+
+async def _ensure_email_presets(db: AsyncSession) -> list[EmailDispatchConfig]:
+    rows = (
+        await db.execute(
+            select(EmailDispatchConfig).order_by(EmailDispatchConfig.provider_preset.asc())
+        )
+    ).scalars().all()
+    if rows:
+        return list(rows)
+    defaults = [
+        EmailDispatchConfig(
+            provider_preset="local_sandbox",
+            display_name="Local Sandbox Queue (No External Send)",
+            smtp_host="",
+            smtp_port=587,
+            smtp_sender="compliance-outreach@example.com",
+            use_tls=False,
+            use_ssl=False,
+            is_active=True,
+            notes="Safe local simulation mode; logs dispatches without sending external emails.",
+        ),
+        EmailDispatchConfig(
+            provider_preset="thenewgeninfotech",
+            display_name="thenewgeninfotech.com (HostGator SMTP)",
+            smtp_host="mail.thenewgeninfotech.com",
+            smtp_port=465,
+            smtp_sender="consulting@thenewgeninfotech.com",
+            smtp_username="consulting@thenewgeninfotech.com",
+            use_tls=False,
+            use_ssl=True,
+            is_active=False,
+            notes="HostGator cPanel mail: port 465 SSL (or 587 STARTTLS). Enter mailbox password & activate.",
+        ),
+        EmailDispatchConfig(
+            provider_preset="gmail",
+            display_name="Gmail SMTP (App Password)",
+            smtp_host="smtp.gmail.com",
+            smtp_port=587,
+            smtp_sender="",
+            smtp_username="",
+            use_tls=True,
+            use_ssl=False,
+            is_active=False,
+            notes="Requires Google 2-Step Verification + 16-char App Password.",
+        ),
+    ]
+    db.add_all(defaults)
+    await db.commit()
+    return defaults
+
+
+@router.get("/email-configs", response_model=list[EmailDispatchConfigOut])
+async def list_email_configs(
+    _actor: ActorContext = Depends(require_roles("SUPERUSER", "CLIENT_ADMIN")),
+    db: AsyncSession = Depends(get_db),
+) -> list[EmailDispatchConfigOut]:
+    rows = await _ensure_email_presets(db)
+    return [_serialize_email_cfg(r) for r in rows]
+
+
+@router.put("/email-configs/{provider_preset}", response_model=EmailDispatchConfigOut)
+async def upsert_email_config(
+    provider_preset: str,
+    payload: EmailDispatchConfigUpsert,
+    actor: ActorContext = Depends(require_roles("SUPERUSER", "CLIENT_ADMIN")),
+    db: AsyncSession = Depends(get_db),
+) -> EmailDispatchConfigOut:
+    await _ensure_email_presets(db)
+    if payload.is_active:
+        others = (
+            await db.execute(
+                select(EmailDispatchConfig).where(
+                    EmailDispatchConfig.provider_preset != provider_preset
+                )
+            )
+        ).scalars().all()
+        for o in others:
+            o.is_active = False
+
+    row = (
+        await db.execute(
+            select(EmailDispatchConfig).where(
+                EmailDispatchConfig.provider_preset == provider_preset
+            )
+        )
+    ).scalar_one_or_none()
+    now = datetime.now(timezone.utc)
+    if row is None:
+        row = EmailDispatchConfig(
+            provider_preset=provider_preset, display_name=payload.display_name
+        )
+        db.add(row)
+
+    row.display_name = payload.display_name
+    row.smtp_host = payload.smtp_host.strip()
+    row.smtp_port = payload.smtp_port
+    row.smtp_sender = payload.smtp_sender.strip()
+    row.smtp_username = payload.smtp_username.strip()
+    row.use_tls = payload.use_tls
+    row.use_ssl = payload.use_ssl
+    row.is_active = payload.is_active
+    row.notes = payload.notes
+    row.updated_by = actor.user_id
+    row.updated_at_utc = now
+
+    if payload.smtp_password is not None and payload.smtp_password.strip():
+        clean_pw = payload.smtp_password.strip()
+        row.encrypted_password_b64 = encrypt_platform_secret(clean_pw)
+        row.password_masked = mask_secret_token(clean_pw)
+
+    await db.flush()
+    await record_audit_event(
+        db,
+        action="EMAIL_DISPATCH_CONFIGURED",
+        actor_user_id=actor.user_id,
+        actor_role=actor.role,
+        resource_id=provider_preset,
+        metadata={
+            "smtp_host": row.smtp_host,
+            "smtp_port": row.smtp_port,
+            "smtp_sender": row.smtp_sender,
+            "is_active": row.is_active,
+            "password_updated": bool(payload.smtp_password and payload.smtp_password.strip()),
+        },
+        client_ip=actor.client_ip,
+    )
+    await db.commit()
+    return _serialize_email_cfg(row)
+
+
+@router.post("/email-configs/{provider_preset}/test", response_model=EmailDispatchTestResponse)
+async def test_email_config(
+    provider_preset: str,
+    payload: EmailDispatchTestRequest | None = None,
+    actor: ActorContext = Depends(require_roles("SUPERUSER", "CLIENT_ADMIN")),
+    db: AsyncSession = Depends(get_db),
+) -> EmailDispatchTestResponse:
+    await _ensure_email_presets(db)
+    row = (
+        await db.execute(
+            select(EmailDispatchConfig).where(
+                EmailDispatchConfig.provider_preset == provider_preset
+            )
+        )
+    ).scalar_one_or_none()
+
+    if provider_preset == "local_sandbox":
+        await record_audit_event(
+            db,
+            action="EMAIL_DISPATCH_TESTED",
+            actor_user_id=actor.user_id,
+            actor_role=actor.role,
+            resource_id=provider_preset,
+            metadata={"valid": True, "delivery_mode": "local-sandbox-queue"},
+            client_ip=actor.client_ip,
+        )
+        await db.commit()
+        return EmailDispatchTestResponse(
+            provider_preset=provider_preset,
+            valid=True,
+            delivery_mode="local-sandbox-queue",
+            message="Local Sandbox Queue is ready (simulates dispatch without sending external emails).",
+            test_email_sent=False,
+        )
+
+    host = ((payload.smtp_host if payload and payload.smtp_host is not None else None) or (row.smtp_host if row else "")).strip()
+    port = (payload.smtp_port if payload and payload.smtp_port is not None else None) or (row.smtp_port if row else 587)
+    sender = ((payload.smtp_sender if payload and payload.smtp_sender is not None else None) or (row.smtp_sender if row else "")).strip()
+    username = ((payload.smtp_username if payload and payload.smtp_username is not None else None) or (row.smtp_username if row else "")).strip()
+    use_tls = payload.use_tls if (payload and payload.use_tls is not None) else (row.use_tls if row else True)
+    use_ssl = payload.use_ssl if (payload and payload.use_ssl is not None) else (row.use_ssl if row else False)
+
+    saved_secret = (
+        decrypt_platform_secret(row.encrypted_password_b64)
+        if row and row.encrypted_password_b64
+        else ""
+    )
+    secret = (
+        payload.smtp_password.strip()
+        if payload and payload.smtp_password and payload.smtp_password.strip()
+        else saved_secret
+    )
+    recipient = payload.test_recipient.strip() if payload and payload.test_recipient else ""
+
+    valid = False
+    test_sent = False
+    delivery_mode = f"smtp:{provider_preset}"
+    message = ""
+
+    if provider_preset == "resend":
+        delivery_mode = "resend"
+        if not secret:
+            message = "Resend API key is missing."
+        elif not recipient:
+            valid = True
+            message = "Resend API key is configured. Enter a Test Recipient Email to send a test email."
+        else:
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    resp = await client.post(
+                        "https://api.resend.com/emails",
+                        headers={"Authorization": f"Bearer {secret}"},
+                        json={
+                            "from": sender or "compliance-outreach@example.com",
+                            "to": [recipient],
+                            "subject": "Antigravity Platform — Resend Test Email",
+                            "text": "Your Resend email configuration is verified.",
+                        },
+                    )
+                    resp.raise_for_status()
+                valid = True
+                test_sent = True
+                message = f"Resend test email sent to {recipient}."
+            except Exception as exc:
+                message = f"Resend test failed: {exc}"
+    else:
+        if not host:
+            message = "SMTP Host is required (e.g. mail.thenewgeninfotech.com or smtp.gmail.com)."
+        else:
+            try:
+                if recipient:
+                    send_smtp_message(
+                        host=host,
+                        port=port,
+                        sender=sender or username,
+                        recipient=recipient,
+                        subject="Antigravity Platform — SMTP Configuration Test",
+                        body=(
+                            f"Hello,\n\nThis is a verified test email from '{provider_preset}' "
+                            f"({host}:{port}, sender={sender or username})."
+                        ),
+                        username=username,
+                        password=secret,
+                        use_tls=use_tls,
+                        use_ssl=use_ssl,
+                    )
+                    valid = True
+                    test_sent = True
+                    message = f"SMTP login succeeded and test email sent to {recipient} via {host}:{port}."
+                else:
+                    verify_smtp_connection(
+                        host=host,
+                        port=port,
+                        username=username,
+                        password=secret,
+                        use_tls=use_tls,
+                        use_ssl=use_ssl,
+                    )
+                    valid = True
+                    message = f"SMTP connection & login verified against {host}:{port} ({username})."
+            except Exception as exc:
+                message = f"SMTP test failed ({host}:{port}): {exc}"
+
+    await record_audit_event(
+        db,
+        action="EMAIL_DISPATCH_TESTED",
+        actor_user_id=actor.user_id,
+        actor_role=actor.role,
+        resource_id=provider_preset,
+        metadata={
+            "valid": valid,
+            "delivery_mode": delivery_mode,
+            "test_email_sent": test_sent,
+            "smtp_host": host,
+        },
+        client_ip=actor.client_ip,
+    )
+    await db.commit()
+    return EmailDispatchTestResponse(
+        provider_preset=provider_preset,
+        valid=valid,
+        delivery_mode=delivery_mode,
+        message=message,
+        test_email_sent=test_sent,
     )
 
 
@@ -1148,7 +1777,7 @@ async def upsert_external_api(
     row.updated_at_utc = now
 
     if payload.api_token is not None and payload.api_token.strip():
-        clean_tok = payload.api_token.strip()
+        clean_tok = payload.api_token.strip().strip('"').strip("'")
         row.encrypted_api_key_b64 = encrypt_platform_secret(clean_tok)
         row.api_key_masked = mask_secret_token(clean_tok)
 
@@ -1212,7 +1841,7 @@ async def validate_external_api_key(
     """
     runtime = await resolve_connector_runtime(db, connector)
     candidate_key = (
-        payload.api_token.strip()
+        payload.api_token.strip().strip('"').strip("'")
         if payload and payload.api_token and payload.api_token.strip()
         else runtime.api_key
     )
@@ -1251,7 +1880,18 @@ async def validate_external_api_key(
                     credits_used = pool.get("used")
                     message = "Hunter.io API key is valid."
                 else:
-                    message = f"Hunter.io rejected key (HTTP {resp.status_code})."
+                    detail = ""
+                    try:
+                        errs = (resp.json() or {}).get("errors") or []
+                        if errs and isinstance(errs, list):
+                            detail = errs[0].get("details", "")
+                    except Exception:
+                        detail = ""
+                    message = (
+                        f"Hunter.io rejected key (HTTP {resp.status_code}): {detail}"
+                        if detail
+                        else f"Hunter.io rejected key (HTTP {resp.status_code})."
+                    )
 
             elif runtime.provider_type == "apollo":
                 resp = await client.get(
@@ -1346,4 +1986,302 @@ async def validate_external_api_key(
         vendor_credits_remaining=credits_remaining,
         vendor_credits_used=credits_used,
         vendor_reset_date=reset_date,
+    )
+
+
+# ----------------------------------------------------------------------------
+# Email Dispatch Configuration & Testing (Local / thenewgeninfotech / Gmail)
+# ----------------------------------------------------------------------------
+def _serialize_email_cfg(row: EmailDispatchConfig) -> EmailDispatchConfigOut:
+    return EmailDispatchConfigOut(
+        config_id=row.config_id,
+        provider_preset=row.provider_preset,
+        display_name=row.display_name,
+        smtp_host=row.smtp_host,
+        smtp_port=row.smtp_port,
+        smtp_sender=row.smtp_sender,
+        smtp_username=row.smtp_username,
+        has_password=bool(row.encrypted_password_b64),
+        password_masked=row.password_masked,
+        use_tls=row.use_tls,
+        use_ssl=row.use_ssl,
+        is_active=row.is_active,
+        notes=row.notes,
+        updated_at_utc=row.updated_at_utc,
+    )
+
+
+async def _ensure_email_presets(db: AsyncSession) -> list[EmailDispatchConfig]:
+    rows = (
+        await db.execute(
+            select(EmailDispatchConfig).order_by(EmailDispatchConfig.provider_preset.asc())
+        )
+    ).scalars().all()
+    if rows:
+        return list(rows)
+    defaults = [
+        EmailDispatchConfig(
+            provider_preset="local_sandbox",
+            display_name="Local Sandbox Queue (No External Send)",
+            smtp_host="",
+            smtp_port=587,
+            smtp_sender="compliance-outreach@example.com",
+            use_tls=False,
+            use_ssl=False,
+            is_active=True,
+            notes="Safe local simulation mode; logs dispatches without sending external emails.",
+        ),
+        EmailDispatchConfig(
+            provider_preset="thenewgeninfotech",
+            display_name="thenewgeninfotech.com (HostGator SMTP)",
+            smtp_host="mail.thenewgeninfotech.com",
+            smtp_port=465,
+            smtp_sender="consulting@thenewgeninfotech.com",
+            smtp_username="consulting@thenewgeninfotech.com",
+            use_tls=False,
+            use_ssl=True,
+            is_active=False,
+            notes="HostGator cPanel mail: port 465 SSL (or 587 STARTTLS). Enter mailbox password & activate.",
+        ),
+        EmailDispatchConfig(
+            provider_preset="gmail",
+            display_name="Gmail SMTP (App Password)",
+            smtp_host="smtp.gmail.com",
+            smtp_port=587,
+            smtp_sender="",
+            smtp_username="",
+            use_tls=True,
+            use_ssl=False,
+            is_active=False,
+            notes="Requires Google 2-Step Verification + 16-char App Password.",
+        ),
+    ]
+    db.add_all(defaults)
+    await db.commit()
+    return defaults
+
+
+@router.get("/email-configs", response_model=list[EmailDispatchConfigOut])
+async def list_email_configs(
+    _actor: ActorContext = Depends(require_roles("SUPERUSER", "CLIENT_ADMIN")),
+    db: AsyncSession = Depends(get_db),
+) -> list[EmailDispatchConfigOut]:
+    rows = await _ensure_email_presets(db)
+    return [_serialize_email_cfg(r) for r in rows]
+
+
+@router.put("/email-configs/{provider_preset}", response_model=EmailDispatchConfigOut)
+async def upsert_email_config(
+    provider_preset: str,
+    payload: EmailDispatchConfigUpsert,
+    actor: ActorContext = Depends(require_roles("SUPERUSER", "CLIENT_ADMIN")),
+    db: AsyncSession = Depends(get_db),
+) -> EmailDispatchConfigOut:
+    await _ensure_email_presets(db)
+    if payload.is_active:
+        others = (
+            await db.execute(
+                select(EmailDispatchConfig).where(
+                    EmailDispatchConfig.provider_preset != provider_preset
+                )
+            )
+        ).scalars().all()
+        for o in others:
+            o.is_active = False
+
+    row = (
+        await db.execute(
+            select(EmailDispatchConfig).where(
+                EmailDispatchConfig.provider_preset == provider_preset
+            )
+        )
+    ).scalar_one_or_none()
+    now = datetime.now(timezone.utc)
+    if row is None:
+        row = EmailDispatchConfig(
+            provider_preset=provider_preset, display_name=payload.display_name
+        )
+        db.add(row)
+
+    row.display_name = payload.display_name
+    row.smtp_host = payload.smtp_host.strip()
+    row.smtp_port = payload.smtp_port
+    row.smtp_sender = payload.smtp_sender.strip()
+    row.smtp_username = payload.smtp_username.strip()
+    row.use_tls = payload.use_tls
+    row.use_ssl = payload.use_ssl
+    row.is_active = payload.is_active
+    row.notes = payload.notes
+    row.updated_by = actor.user_id
+    row.updated_at_utc = now
+
+    if payload.smtp_password is not None and payload.smtp_password.strip():
+        clean_pw = payload.smtp_password.strip()
+        row.encrypted_password_b64 = encrypt_platform_secret(clean_pw)
+        row.password_masked = mask_secret_token(clean_pw)
+
+    await db.flush()
+    await record_audit_event(
+        db,
+        action="EMAIL_DISPATCH_CONFIGURED",
+        actor_user_id=actor.user_id,
+        actor_role=actor.role,
+        resource_id=provider_preset,
+        metadata={
+            "smtp_host": row.smtp_host,
+            "smtp_port": row.smtp_port,
+            "smtp_sender": row.smtp_sender,
+            "is_active": row.is_active,
+            "password_updated": bool(payload.smtp_password and payload.smtp_password.strip()),
+        },
+        client_ip=actor.client_ip,
+    )
+    await db.commit()
+    return _serialize_email_cfg(row)
+
+
+@router.post("/email-configs/{provider_preset}/test", response_model=EmailDispatchTestResponse)
+async def test_email_config(
+    provider_preset: str,
+    payload: EmailDispatchTestRequest | None = None,
+    actor: ActorContext = Depends(require_roles("SUPERUSER", "CLIENT_ADMIN")),
+    db: AsyncSession = Depends(get_db),
+) -> EmailDispatchTestResponse:
+    await _ensure_email_presets(db)
+    row = (
+        await db.execute(
+            select(EmailDispatchConfig).where(
+                EmailDispatchConfig.provider_preset == provider_preset
+            )
+        )
+    ).scalar_one_or_none()
+
+    if provider_preset == "local_sandbox":
+        await record_audit_event(
+            db,
+            action="EMAIL_DISPATCH_TESTED",
+            actor_user_id=actor.user_id,
+            actor_role=actor.role,
+            resource_id=provider_preset,
+            metadata={"valid": True, "delivery_mode": "local-sandbox-queue"},
+            client_ip=actor.client_ip,
+        )
+        await db.commit()
+        return EmailDispatchTestResponse(
+            provider_preset=provider_preset,
+            valid=True,
+            delivery_mode="local-sandbox-queue",
+            message="Local Sandbox Queue is ready (simulates dispatch without sending external emails).",
+            test_email_sent=False,
+        )
+
+    host = ((payload.smtp_host if payload and payload.smtp_host is not None else None) or (row.smtp_host if row else "")).strip()
+    port = (payload.smtp_port if payload and payload.smtp_port is not None else None) or (row.smtp_port if row else 587)
+    sender = ((payload.smtp_sender if payload and payload.smtp_sender is not None else None) or (row.smtp_sender if row else "")).strip()
+    username = ((payload.smtp_username if payload and payload.smtp_username is not None else None) or (row.smtp_username if row else "")).strip()
+    use_tls = payload.use_tls if (payload and payload.use_tls is not None) else (row.use_tls if row else True)
+    use_ssl = payload.use_ssl if (payload and payload.use_ssl is not None) else (row.use_ssl if row else False)
+
+    saved_secret = (
+        decrypt_platform_secret(row.encrypted_password_b64)
+        if row and row.encrypted_password_b64
+        else ""
+    )
+    secret = (
+        payload.smtp_password.strip()
+        if payload and payload.smtp_password and payload.smtp_password.strip()
+        else saved_secret
+    )
+    recipient = payload.test_recipient.strip() if payload and payload.test_recipient else ""
+
+    valid = False
+    test_sent = False
+    delivery_mode = f"smtp:{provider_preset}"
+    message = ""
+
+    if provider_preset == "resend":
+        delivery_mode = "resend"
+        if not secret:
+            message = "Resend API key is missing."
+        elif not recipient:
+            valid = True
+            message = "Resend API key is configured. Enter a Test Recipient Email to send a test email."
+        else:
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    resp = await client.post(
+                        "https://api.resend.com/emails",
+                        headers={"Authorization": f"Bearer {secret}"},
+                        json={
+                            "from": sender or "compliance-outreach@example.com",
+                            "to": [recipient],
+                            "subject": "Antigravity Platform — Resend Test Email",
+                            "text": "Your Resend email configuration is verified.",
+                        },
+                    )
+                    resp.raise_for_status()
+                valid = True
+                test_sent = True
+                message = f"Resend test email sent to {recipient}."
+            except Exception as exc:
+                message = f"Resend test failed: {exc}"
+    else:
+        if not host:
+            message = "SMTP Host is required (e.g. mail.thenewgeninfotech.com or smtp.gmail.com)."
+        else:
+            try:
+                if recipient:
+                    send_smtp_message(
+                        host=host,
+                        port=port,
+                        sender=sender or username,
+                        recipient=recipient,
+                        subject="Antigravity Platform — SMTP Configuration Test",
+                        body=(
+                            f"Hello,\n\nThis is a verified test email from '{provider_preset}' "
+                            f"({host}:{port}, sender={sender or username})."
+                        ),
+                        username=username,
+                        password=secret,
+                        use_tls=use_tls,
+                        use_ssl=use_ssl,
+                    )
+                    valid = True
+                    test_sent = True
+                    message = f"SMTP login succeeded and test email sent to {recipient} via {host}:{port}."
+                else:
+                    verify_smtp_connection(
+                        host=host,
+                        port=port,
+                        username=username,
+                        password=secret,
+                        use_tls=use_tls,
+                        use_ssl=use_ssl,
+                    )
+                    valid = True
+                    message = f"SMTP connection & login verified against {host}:{port} ({username})."
+            except Exception as exc:
+                message = f"SMTP test failed ({host}:{port}): {exc}"
+
+    await record_audit_event(
+        db,
+        action="EMAIL_DISPATCH_TESTED",
+        actor_user_id=actor.user_id,
+        actor_role=actor.role,
+        resource_id=provider_preset,
+        metadata={
+            "valid": valid,
+            "delivery_mode": delivery_mode,
+            "test_email_sent": test_sent,
+            "smtp_host": host,
+        },
+        client_ip=actor.client_ip,
+    )
+    await db.commit()
+    return EmailDispatchTestResponse(
+        provider_preset=provider_preset,
+        valid=valid,
+        delivery_mode=delivery_mode,
+        message=message,
+        test_email_sent=test_sent,
     )

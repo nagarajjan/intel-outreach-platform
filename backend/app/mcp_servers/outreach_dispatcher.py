@@ -15,10 +15,76 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai.pii_tokenizer import build_token_map_from_pii, rehydrate_text
 from app.config import get_settings
 from app.mcp_servers.context import SignedMCPContext
-from app.models.tables import ContactsPIIVault, EntityTemplate, ExtractedRecord, OutreachDraft, SuppressionEntry
+from app.models.tables import (
+    ContactsPIIVault,
+    EmailDispatchConfig,
+    EntityTemplate,
+    ExtractedRecord,
+    OutreachDraft,
+    SuppressionEntry,
+)
 from app.security.audit import record_audit_event
 from app.security.auth import verify_hitl_approval_token
-from app.security.vault import decrypt_pii_from_vault, hash_identifier
+from app.security.vault import (
+    decrypt_pii_from_vault,
+    decrypt_platform_secret,
+    hash_identifier,
+)
+
+
+def send_smtp_message(
+    *,
+    host: str,
+    port: int,
+    sender: str,
+    recipient: str,
+    subject: str,
+    body: str,
+    username: str = "",
+    password: str = "",
+    use_tls: bool = True,
+    use_ssl: bool = False,
+) -> None:
+    """Sends a single email via authenticated SMTP (SSL 465 or STARTTLS 587)."""
+    msg = EmailMessage()
+    msg["From"] = sender or username
+    msg["To"] = recipient
+    msg["Subject"] = subject
+    msg.set_content(body)
+    if use_ssl or port == 465:
+        with smtplib.SMTP_SSL(host, port, timeout=15) as server:
+            if username and password:
+                server.login(username, password)
+            server.send_message(msg)
+    else:
+        with smtplib.SMTP(host, port, timeout=15) as server:
+            if use_tls:
+                server.starttls()
+            if username and password:
+                server.login(username, password)
+            server.send_message(msg)
+
+
+def verify_smtp_connection(
+    *,
+    host: str,
+    port: int,
+    username: str = "",
+    password: str = "",
+    use_tls: bool = True,
+    use_ssl: bool = False,
+) -> None:
+    """Verifies SMTP server connectivity and login credentials without sending mail."""
+    if use_ssl or port == 465:
+        with smtplib.SMTP_SSL(host, port, timeout=15) as server:
+            if username and password:
+                server.login(username, password)
+    else:
+        with smtplib.SMTP(host, port, timeout=15) as server:
+            if use_tls:
+                server.starttls()
+            if username and password:
+                server.login(username, password)
 
 
 class OutreachDispatcherMCP:
@@ -140,7 +206,55 @@ class OutreachDispatcherMCP:
                 resp.raise_for_status()
             delivery_mode = "n8n-webhook"
         elif draft.channel == "email" and recipient_email:
-            if settings.resend_api_key:
+            active_email_cfg = (
+                await db.execute(
+                    select(EmailDispatchConfig).where(EmailDispatchConfig.is_active == True)  # noqa: E712
+                )
+            ).scalar_one_or_none()
+
+            if active_email_cfg and active_email_cfg.provider_preset == "resend":
+                api_key = (
+                    decrypt_platform_secret(active_email_cfg.encrypted_password_b64)
+                    if active_email_cfg.encrypted_password_b64
+                    else settings.resend_api_key
+                )
+                sender = active_email_cfg.smtp_sender or settings.smtp_sender
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    await client.post(
+                        "https://api.resend.com/emails",
+                        headers={"Authorization": f"Bearer {api_key}"},
+                        json={
+                            "from": sender,
+                            "to": [recipient_email],
+                            "subject": final_subject,
+                            "text": final_body,
+                        },
+                    )
+                delivery_mode = "resend"
+            elif (
+                active_email_cfg
+                and active_email_cfg.provider_preset != "local_sandbox"
+                and active_email_cfg.smtp_host
+            ):
+                smtp_pwd = (
+                    decrypt_platform_secret(active_email_cfg.encrypted_password_b64)
+                    if active_email_cfg.encrypted_password_b64
+                    else ""
+                )
+                send_smtp_message(
+                    host=active_email_cfg.smtp_host,
+                    port=active_email_cfg.smtp_port,
+                    sender=active_email_cfg.smtp_sender or active_email_cfg.smtp_username,
+                    recipient=recipient_email,
+                    subject=final_subject,
+                    body=final_body,
+                    username=active_email_cfg.smtp_username,
+                    password=smtp_pwd,
+                    use_tls=active_email_cfg.use_tls,
+                    use_ssl=active_email_cfg.use_ssl,
+                )
+                delivery_mode = f"smtp:{active_email_cfg.provider_preset}"
+            elif settings.resend_api_key:
                 async with httpx.AsyncClient(timeout=10.0) as client:
                     await client.post(
                         "https://api.resend.com/emails",
@@ -154,13 +268,18 @@ class OutreachDispatcherMCP:
                     )
                 delivery_mode = "resend"
             elif settings.smtp_host:
-                msg = EmailMessage()
-                msg["From"] = settings.smtp_sender
-                msg["To"] = recipient_email
-                msg["Subject"] = final_subject
-                msg.set_content(final_body)
-                with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10) as server:
-                    server.send_message(msg)
+                send_smtp_message(
+                    host=settings.smtp_host,
+                    port=settings.smtp_port,
+                    sender=settings.smtp_sender or settings.smtp_username,
+                    recipient=recipient_email,
+                    subject=final_subject,
+                    body=final_body,
+                    username=settings.smtp_username,
+                    password=settings.smtp_password,
+                    use_tls=settings.smtp_use_tls,
+                    use_ssl=settings.smtp_use_ssl,
+                )
                 delivery_mode = "smtp"
         elif draft.channel == "linkedin":
             delivery_mode = "linkedin-webhook-queue"

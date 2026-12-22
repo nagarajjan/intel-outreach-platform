@@ -100,6 +100,11 @@ Every AI-generated outreach draft must pass human review before any communicatio
   3. Click **Test Key & Check Live Balance** (or **Test Key** on any row) to validate whether the key is active and inspect live vendor credits (`Hunter /v2/account`, `PDL X-TotalLimit-Remaining`, `Apollo /auth/health`).
   4. Choose **Subscription Tier** (`FREE` vs `PAID`), set **Monthly Token Limit** (`0` for unlimited), and toggle **Enable Connector** or **Set as Platform Default API**—taking effect immediately in Entity Explorer (`/explorer`) and API calls.
   5. Monitor per-tenant monthly usage and remaining credits in **Monthly Token Availability & Quota Tracker** (auto-resets every UTC month `YYYY-MM`, with one-click **Reset** for testing).
+- **Email Dispatch Configuration & Test (`SUPERUSER` & `CLIENT_ADMIN`):**
+  1. In **Admin Governance (`/admin`)**, scroll to **Email Dispatch Configuration & Test**.
+  2. Click **Configure / Test** on `local_sandbox`, `thenewgeninfotech` (HostGator `consulting@thenewgeninfotech.com` SSL port `465`), or `gmail` (STARTTLS port `587`), or enter a `custom_smtp` / `resend` preset.
+  3. Enter the SMTP password / Gmail App Password (stored encrypted with AES-256-GCM), enter a **Test Recipient Email**, and click **Test Connection / Send Test Email** (or **Test Saved** on an existing row) to verify authentication and send a verification email immediately.
+  4. Check **Set as Active Outbound Mailer** and click **Save & Activate Mailer** so post-HITL outreach approvals dispatch through that provider.
 
 ---
 

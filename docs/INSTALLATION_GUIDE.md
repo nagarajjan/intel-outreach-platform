@@ -23,13 +23,15 @@ Project root path:
 
 ## 2. Option A: Local Development Installation (No Docker Required)
 
-### Fast One-Click Launcher (`start-platform.bat`)
-On Windows, you can automate Steps 1–4 with the included batch launcher:
+### Fast One-Click Launcher (`run-platform.bat`)
+On Windows, double-click `run-platform.bat` for an interactive menu (Docker, Docker+n8n, Local Dev, Tests, Stop, Reset), or run with arguments:
 ```powershell
 cd C:\Users\Nagarajan\.gemini\antigravity\scratch\intel-outreach-platform
-.\start-platform.bat --reseed   # creates .venv, seeds local_dev.db, installs npm deps & opens both terminals
+.\run-platform.bat reseed   # creates .venv, seeds fresh local_dev.db, installs npm deps & opens both terminals
+.\run-platform.bat local    # subsequent local runs preserving local_dev.db
+.\run-platform.bat docker   # build & start Docker Compose stack
+.\run-platform.bat test     # run TypeScript check + pytest -v
 ```
-*(Run `.\start-platform.bat` without `--reseed` on subsequent launches to preserve your data.)*
 
 ### Manual Step-by-Step Setup
 #### Step 1 — Configure Backend Virtual Environment & Dependencies

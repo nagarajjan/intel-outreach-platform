@@ -145,6 +145,8 @@ Every MCP call carries a `SignedMCPContext` signed with HMAC-SHA256 (`MCP_CONTEX
 | | `POST /governance/enrichment-quotas/reset` | Reset current-month quota counters | `CLIENT_ADMIN` |
 | | `GET/PUT /governance/external-apis` | List / configure external APIs & encrypted tokens | `SUPERUSER` |
 | | `GET /governance/external-apis/available` | List enabled external APIs (non-secret) | Authenticated |
+| | `GET/PUT /governance/email-configs` | List / save encrypted Email Dispatch presets (`local_sandbox`, `thenewgeninfotech`, `gmail`, `custom_smtp`, `resend`) | `SUPERUSER` / `CLIENT_ADMIN` |
+| | `POST /governance/email-configs/{preset}/test` | Verify SMTP/API login and optionally send a test email | `SUPERUSER` / `CLIENT_ADMIN` |
 | **Records** | `POST /records/discover` | Ingest, schema-extract, vault & screen batch | `can_run_discovery` |
 | | `GET /records` | List masked records in permitted categories | `can_view_records` |
 | | `POST /records/{id}/unmask` | Decrypt PII from vault (logged) | `can_unmask_pii` (or active break-glass) |

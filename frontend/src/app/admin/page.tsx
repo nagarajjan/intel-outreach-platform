@@ -86,6 +86,30 @@ interface ValidationResult {
   vendor_reset_date: string | null;
 }
 
+interface EmailConfigRow {
+  config_id: string;
+  provider_preset: string;
+  display_name: string;
+  smtp_host: string;
+  smtp_port: number;
+  smtp_sender: string;
+  smtp_username: string;
+  has_password: boolean;
+  password_masked: string;
+  use_tls: boolean;
+  use_ssl: boolean;
+  is_active: boolean;
+  notes: string;
+}
+
+interface EmailTestResult {
+  provider_preset: string;
+  valid: boolean;
+  delivery_mode: string;
+  message: string;
+  test_email_sent: boolean;
+}
+
 const PERM_FLAGS = [
   { key: "can_view_records", label: "View" },
   { key: "can_run_discovery", label: "Discover" },
@@ -137,6 +161,23 @@ export default function AdminPage() {
   const [apiDefault, setApiDefault] = useState(true);
   const [apiNotes, setApiNotes] = useState("");
 
+  // Email Dispatch Configuration & Test state
+  const [emailConfigs, setEmailConfigs] = useState<EmailConfigRow[]>([]);
+  const [emailPreset, setEmailPreset] = useState("thenewgeninfotech");
+  const [emailDisplayName, setEmailDisplayName] = useState("thenewgeninfotech.com (HostGator SMTP)");
+  const [emailHost, setEmailHost] = useState("mail.thenewgeninfotech.com");
+  const [emailPort, setEmailPort] = useState(465);
+  const [emailSender, setEmailSender] = useState("consulting@thenewgeninfotech.com");
+  const [emailUsername, setEmailUsername] = useState("consulting@thenewgeninfotech.com");
+  const [emailPassword, setEmailPassword] = useState("");
+  const [emailUseTls, setEmailUseTls] = useState(false);
+  const [emailUseSsl, setEmailUseSsl] = useState(true);
+  const [emailActive, setEmailActive] = useState(true);
+  const [emailNotes, setEmailNotes] = useState("");
+  const [emailTestRecipient, setEmailTestRecipient] = useState("");
+  const [testingEmail, setTestingEmail] = useState(false);
+  const [emailTestRes, setEmailTestRes] = useState<EmailTestResult | null>(null);
+
   const loadAdminData = useCallback(async () => {
     if (!user || (user.role !== "CLIENT_ADMIN" && user.role !== "SUPERUSER")) return;
     try {
@@ -154,18 +195,20 @@ export default function AdminPage() {
         }
       }
       const q = user.role === "SUPERUSER" && scopedTenantId ? `?tenant_id=${scopedTenantId}` : "";
-      const [c, g, u, p, qRows] = await Promise.all([
+      const [c, g, u, p, qRows, eRows] = await Promise.all([
         apiFetch<Category[]>(`/governance/categories${q}`),
         apiFetch<Group[]>(`/governance/groups${q}`),
         apiFetch<UserRow[]>(`/governance/users${q}`),
         apiFetch<PermRow[]>(`/governance/permissions${q}`),
         apiFetch<EnrichmentQuotaRow[]>(`/governance/enrichment-quotas${q}`),
+        apiFetch<EmailConfigRow[]>("/governance/email-configs"),
       ]);
       setCategories(c);
       setGroups(g);
       setUsers(u);
       setPerms(p);
       setQuotas(qRows);
+      setEmailConfigs(eRows);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load admin console");
     }
@@ -348,6 +391,83 @@ export default function AdminPage() {
       setError(err instanceof Error ? err.message : "Validation failed");
     } finally {
       setValidatingConnector(null);
+    }
+  };
+
+  const selectEmailPreset = (row: EmailConfigRow) => {
+    setEmailPreset(row.provider_preset);
+    setEmailDisplayName(row.display_name);
+    setEmailHost(row.smtp_host);
+    setEmailPort(row.smtp_port);
+    setEmailSender(row.smtp_sender);
+    setEmailUsername(row.smtp_username);
+    setEmailPassword("");
+    setEmailUseTls(row.use_tls);
+    setEmailUseSsl(row.use_ssl);
+    setEmailActive(true);
+    setEmailNotes(row.notes);
+    setEmailTestRes(null);
+  };
+
+  const saveEmailConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    setStatusMsg("");
+    try {
+      await apiFetch(`/governance/email-configs/${encodeURIComponent(emailPreset)}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          display_name: emailDisplayName,
+          smtp_host: emailHost,
+          smtp_port: Number(emailPort),
+          smtp_sender: emailSender,
+          smtp_username: emailUsername,
+          smtp_password: emailPassword.trim() ? emailPassword.trim() : null,
+          use_tls: emailUseTls,
+          use_ssl: emailUseSsl,
+          is_active: emailActive,
+          notes: emailNotes,
+        }),
+      });
+      setEmailPassword("");
+      setStatusMsg(`Saved email mailer '${emailPreset}'${emailActive ? " and set as active." : "."}`);
+      await loadAdminData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save email configuration");
+    }
+  };
+
+  const runEmailTest = async (presetOverride?: string) => {
+    const targetPreset = presetOverride || emailPreset;
+    setError("");
+    setEmailTestRes(null);
+    setTestingEmail(true);
+    try {
+      const body =
+        presetOverride && presetOverride !== emailPreset
+          ? { test_recipient: emailTestRecipient.trim() || null }
+          : {
+              smtp_host: emailHost,
+              smtp_port: Number(emailPort),
+              smtp_sender: emailSender,
+              smtp_username: emailUsername,
+              smtp_password: emailPassword.trim() ? emailPassword.trim() : null,
+              use_tls: emailUseTls,
+              use_ssl: emailUseSsl,
+              test_recipient: emailTestRecipient.trim() || null,
+            };
+      const res = await apiFetch<EmailTestResult>(
+        `/governance/email-configs/${encodeURIComponent(targetPreset)}/test`,
+        {
+          method: "POST",
+          body: JSON.stringify(body),
+        }
+      );
+      setEmailTestRes(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Email test failed");
+    } finally {
+      setTestingEmail(false);
     }
   };
 
@@ -750,6 +870,255 @@ export default function AdminPage() {
           </Card>
         </>
       )}
+
+      {/* Email Dispatch Configuration & Test (Local / thenewgeninfotech / Gmail) */}
+      <Card>
+        <CardHeader
+          title="Email Dispatch Configuration & Test (Local / thenewgeninfotech.com / Gmail)"
+          subtitle="Select a mailer preset, save encrypted SMTP/API credentials, test connection, or send a live test email"
+        />
+        <div className="space-y-5 p-5">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 text-slate-500">
+                  <th className="py-2 pr-3">Mailer Preset</th>
+                  <th className="py-2 pr-3">SMTP Host / Port</th>
+                  <th className="py-2 pr-3">Sender</th>
+                  <th className="py-2 pr-3">Password / Key</th>
+                  <th className="py-2 pr-3">Status</th>
+                  <th className="py-2">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {emailConfigs.map((row) => (
+                  <tr key={row.config_id}>
+                    <td className="py-2.5 pr-3">
+                      <div className="font-semibold text-slate-900">{row.display_name}</div>
+                      <div className="font-mono text-[11px] text-slate-500">{row.provider_preset}</div>
+                    </td>
+                    <td className="py-2.5 pr-3 font-mono text-[11px] text-slate-600">
+                      {row.smtp_host ? `${row.smtp_host}:${row.smtp_port}` : "Local Queue"}
+                    </td>
+                    <td className="py-2.5 pr-3 text-slate-700">{row.smtp_sender || "-"}</td>
+                    <td className="py-2.5 pr-3">
+                      {row.provider_preset === "local_sandbox" ? (
+                        <Badge variant="slate">Not Needed</Badge>
+                      ) : row.has_password ? (
+                        <Badge variant="green">{row.password_masked}</Badge>
+                      ) : (
+                        <Badge variant="red">Not Set</Badge>
+                      )}
+                    </td>
+                    <td className="py-2.5 pr-3">
+                      <Badge variant={row.is_active ? "green" : "slate"}>
+                        {row.is_active ? "ACTIVE" : "INACTIVE"}
+                      </Badge>
+                    </td>
+                    <td className="py-2.5">
+                      <div className="flex flex-wrap gap-1.5">
+                        <Button size="sm" variant="secondary" onClick={() => selectEmailPreset(row)}>
+                          Configure
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={testingEmail}
+                          onClick={() => runEmailTest(row.provider_preset)}
+                        >
+                          Test Saved
+                        </Button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <form onSubmit={saveEmailConfig} className="grid grid-cols-1 gap-3 border-t border-slate-100 pt-4 md:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600">Mailer Preset</label>
+              <select
+                value={emailPreset}
+                onChange={(e) => {
+                  const p = e.target.value;
+                  const existing = emailConfigs.find((x) => x.provider_preset === p);
+                  if (existing) {
+                    selectEmailPreset(existing);
+                    return;
+                  }
+                  setEmailPreset(p);
+                  if (p === "gmail") {
+                    setEmailDisplayName("Gmail SMTP (App Password)");
+                    setEmailHost("smtp.gmail.com");
+                    setEmailPort(587);
+                    setEmailUseTls(true);
+                    setEmailUseSsl(false);
+                  } else if (p === "thenewgeninfotech") {
+                    setEmailDisplayName("thenewgeninfotech.com (HostGator SMTP)");
+                    setEmailHost("mail.thenewgeninfotech.com");
+                    setEmailPort(465);
+                    setEmailSender("consulting@thenewgeninfotech.com");
+                    setEmailUsername("consulting@thenewgeninfotech.com");
+                    setEmailUseTls(false);
+                    setEmailUseSsl(true);
+                  } else if (p === "local_sandbox") {
+                    setEmailDisplayName("Local Sandbox Queue (No External Send)");
+                    setEmailHost("");
+                  }
+                }}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              >
+                <option value="local_sandbox">Local Sandbox Queue (Simulated)</option>
+                <option value="thenewgeninfotech">thenewgeninfotech.com (HostGator SMTP)</option>
+                <option value="gmail">Gmail SMTP (App Password)</option>
+                <option value="custom_smtp">Custom SMTP Server</option>
+                <option value="resend">Resend API</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600">Display Name</label>
+              <Input
+                required
+                value={emailDisplayName}
+                onChange={(e) => setEmailDisplayName(e.target.value)}
+              />
+            </div>
+
+            {emailPreset !== "local_sandbox" && (
+              <>
+                {emailPreset !== "resend" && (
+                  <>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-600">SMTP Host</label>
+                      <Input
+                        value={emailHost}
+                        onChange={(e) => setEmailHost(e.target.value)}
+                        placeholder="mail.thenewgeninfotech.com or smtp.gmail.com"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-600">SMTP Port</label>
+                      <Input
+                        type="number"
+                        value={emailPort}
+                        onChange={(e) => setEmailPort(Number(e.target.value))}
+                      />
+                    </div>
+                  </>
+                )}
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-600">Sender Email (From)</label>
+                  <Input
+                    value={emailSender}
+                    onChange={(e) => setEmailSender(e.target.value)}
+                    placeholder="consulting@thenewgeninfotech.com"
+                  />
+                </div>
+                {emailPreset !== "resend" && (
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-slate-600">SMTP Username</label>
+                    <Input
+                      value={emailUsername}
+                      onChange={(e) => setEmailUsername(e.target.value)}
+                      placeholder="consulting@thenewgeninfotech.com"
+                    />
+                  </div>
+                )}
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-600">
+                    {emailPreset === "resend"
+                      ? "Resend API Key"
+                      : "SMTP Password / Gmail App Password (blank keeps existing)"}
+                  </label>
+                  <Input
+                    type="password"
+                    value={emailPassword}
+                    onChange={(e) => setEmailPassword(e.target.value)}
+                    placeholder="Encrypted with AES-256-GCM at rest"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-600">
+                    Test Recipient Email (optional — sends a real test email if filled)
+                  </label>
+                  <Input
+                    type="email"
+                    value={emailTestRecipient}
+                    onChange={(e) => setEmailTestRecipient(e.target.value)}
+                    placeholder="your-inbox@example.com"
+                  />
+                </div>
+                {emailPreset !== "resend" && (
+                  <div className="flex items-center gap-6 md:col-span-2">
+                    <label className="flex items-center gap-2 text-xs text-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={emailUseSsl}
+                        onChange={(e) => setEmailUseSsl(e.target.checked)}
+                        className="h-4 w-4 accent-blue-600"
+                      />
+                      Use SSL (Port 465 — HostGator)
+                    </label>
+                    <label className="flex items-center gap-2 text-xs text-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={emailUseTls}
+                        onChange={(e) => setEmailUseTls(e.target.checked)}
+                        className="h-4 w-4 accent-blue-600"
+                      />
+                      Use STARTTLS (Port 587 — Gmail / HostGator TLS)
+                    </label>
+                  </div>
+                )}
+              </>
+            )}
+
+            <div className="flex items-center gap-6 md:col-span-2">
+              <label className="flex items-center gap-2 text-sm text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={emailActive}
+                  onChange={(e) => setEmailActive(e.target.checked)}
+                  className="h-4 w-4 accent-blue-600"
+                />
+                Set as Active Email Dispatcher
+              </label>
+            </div>
+
+            <div className="flex flex-wrap gap-2 md:col-span-2">
+              <Button type="submit">Save Email Configuration</Button>
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={testingEmail}
+                onClick={() => runEmailTest()}
+              >
+                {testingEmail ? "Testing Connection..." : "Test Connection / Send Test Email"}
+              </Button>
+            </div>
+          </form>
+
+          {emailTestRes && (
+            <div
+              className={`rounded-lg border p-3 text-xs ${
+                emailTestRes.valid
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                  : "border-rose-200 bg-rose-50 text-rose-900"
+              }`}
+            >
+              <div className="flex items-center gap-2 font-semibold">
+                <Badge variant={emailTestRes.valid ? "green" : "red"}>
+                  {emailTestRes.valid ? "EMAIL CHECK PASSED" : "EMAIL CHECK FAILED"}
+                </Badge>
+                <span className="font-mono">{emailTestRes.delivery_mode}</span>
+              </div>
+              <p className="mt-1">{emailTestRes.message}</p>
+            </div>
+          )}
+        </div>
+      </Card>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <Card>

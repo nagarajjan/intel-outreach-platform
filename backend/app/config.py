@@ -38,6 +38,10 @@ class Settings(BaseSettings):
     smtp_host: str = ""
     smtp_port: int = 587
     smtp_sender: str = "compliance-outreach@example.com"
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_use_tls: bool = True
+    smtp_use_ssl: bool = False
     sendgrid_api_key: str = ""
     resend_api_key: str = ""
     n8n_dispatch_webhook_url: str = ""
