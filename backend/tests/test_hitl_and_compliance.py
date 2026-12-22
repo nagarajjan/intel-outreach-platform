@@ -728,6 +728,33 @@ async def test_configure_and_test_email_providers_local_hostgator_gmail(
     assert lt_data["valid"] is True
     assert lt_data["delivery_mode"] == "local-sandbox-queue"
 
+    # 2b. Testing or activating an SMTP preset without a password must fail clearly
+    empty_pw_test = await client.post(
+        "/api/v1/governance/email-configs/thenewgeninfotech/test",
+        headers=su_headers,
+        json={},
+    )
+    assert empty_pw_test.status_code == 200, empty_pw_test.text
+    assert empty_pw_test.json()["valid"] is False
+
+    empty_pw_activate = await client.put(
+        "/api/v1/governance/email-configs/thenewgeninfotech",
+        headers=su_headers,
+        json={
+            "display_name": "thenewgeninfotech.com (HostGator)",
+            "smtp_host": "mail.thenewgeninfotech.com",
+            "smtp_port": 465,
+            "smtp_sender": "consulting@thenewgeninfotech.com",
+            "smtp_username": "consulting@thenewgeninfotech.com",
+            "smtp_password": None,
+            "use_tls": False,
+            "use_ssl": True,
+            "is_active": True,
+            "notes": "",
+        },
+    )
+    assert empty_pw_activate.status_code == 400
+
     # 3. Mock smtplib.SMTP_SSL (HostGator port 465) and SMTP (Gmail port 587)
     smtp_events: list[dict] = []
 

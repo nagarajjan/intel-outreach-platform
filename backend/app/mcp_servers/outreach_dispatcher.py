@@ -75,16 +75,20 @@ def verify_smtp_connection(
     use_ssl: bool = False,
 ) -> None:
     """Verifies SMTP server connectivity and login credentials without sending mail."""
+    if not password:
+        raise ValueError("SMTP password is required to verify authenticated login.")
     if use_ssl or port == 465:
         with smtplib.SMTP_SSL(host, port, timeout=15) as server:
-            if username and password:
+            if username:
                 server.login(username, password)
+            server.noop()
     else:
         with smtplib.SMTP(host, port, timeout=15) as server:
             if use_tls:
                 server.starttls()
-            if username and password:
+            if username:
                 server.login(username, password)
+            server.noop()
 
 
 class OutreachDispatcherMCP:

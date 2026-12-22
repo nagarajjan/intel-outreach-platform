@@ -176,7 +176,9 @@ export default function AdminPage() {
   const [emailNotes, setEmailNotes] = useState("");
   const [emailTestRecipient, setEmailTestRecipient] = useState("");
   const [testingEmail, setTestingEmail] = useState(false);
+  const [savingEmail, setSavingEmail] = useState(false);
   const [emailTestRes, setEmailTestRes] = useState<EmailTestResult | null>(null);
+  const [emailFeedback, setEmailFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
   const loadAdminData = useCallback(async () => {
     if (!user || (user.role !== "CLIENT_ADMIN" && user.role !== "SUPERUSER")) return;
@@ -407,44 +409,110 @@ export default function AdminPage() {
     setEmailActive(true);
     setEmailNotes(row.notes);
     setEmailTestRes(null);
+    setEmailFeedback(null);
+  };
+
+  const persistEmailConfig = async (forceActive?: boolean): Promise<EmailConfigRow | null> => {
+    setError("");
+    setStatusMsg("");
+    setEmailFeedback(null);
+    setSavingEmail(true);
+    const desiredActive = forceActive ?? emailActive;
+    try {
+      const saved = await apiFetch<EmailConfigRow>(
+        `/governance/email-configs/${encodeURIComponent(emailPreset)}`,
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            display_name: emailDisplayName,
+            smtp_host: emailHost,
+            smtp_port: Number(emailPort),
+            smtp_sender: emailSender,
+            smtp_username: emailUsername,
+            smtp_password: emailPassword.trim() ? emailPassword.trim() : null,
+            use_tls: emailUseTls,
+            use_ssl: emailUseSsl,
+            is_active: desiredActive,
+            notes: emailNotes,
+          }),
+        }
+      );
+      setEmailPassword("");
+      setEmailActive(saved.is_active);
+      setEmailFeedback({
+        kind: "ok",
+        text: `Saved '${saved.provider_preset}' (${saved.is_active ? "ACTIVE outbound mailer" : "INACTIVE"}).`,
+      });
+      await loadAdminData();
+      return saved;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to save email configuration";
+      setEmailFeedback({ kind: "err", text: msg });
+      setError(msg);
+      return null;
+    } finally {
+      setSavingEmail(false);
+    }
   };
 
   const saveEmailConfig = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError("");
-    setStatusMsg("");
-    try {
-      await apiFetch(`/governance/email-configs/${encodeURIComponent(emailPreset)}`, {
-        method: "PUT",
-        body: JSON.stringify({
-          display_name: emailDisplayName,
-          smtp_host: emailHost,
-          smtp_port: Number(emailPort),
-          smtp_sender: emailSender,
-          smtp_username: emailUsername,
-          smtp_password: emailPassword.trim() ? emailPassword.trim() : null,
-          use_tls: emailUseTls,
-          use_ssl: emailUseSsl,
-          is_active: emailActive,
-          notes: emailNotes,
-        }),
-      });
-      setEmailPassword("");
-      setStatusMsg(`Saved email mailer '${emailPreset}'${emailActive ? " and set as active." : "."}`);
-      await loadAdminData();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save email configuration");
+    await persistEmailConfig();
+  };
+
+  const saveActivateAndTestEmail = async () => {
+    setEmailActive(true);
+    const saved = await persistEmailConfig(true);
+    if (saved) {
+      await runEmailTest(saved.provider_preset, true);
     }
   };
 
-  const runEmailTest = async (presetOverride?: string) => {
+  const activateEmailRow = async (row: EmailConfigRow) => {
+    if (row.provider_preset !== "local_sandbox" && !row.has_password) {
+      selectEmailPreset(row);
+      setEmailFeedback({
+        kind: "err",
+        text: `Enter the SMTP Password / App Password for '${row.provider_preset}' below, then click "Save, Activate & Test".`,
+      });
+      return;
+    }
+    setEmailFeedback(null);
+    try {
+      const saved = await apiFetch<EmailConfigRow>(
+        `/governance/email-configs/${encodeURIComponent(row.provider_preset)}`,
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            display_name: row.display_name,
+            smtp_host: row.smtp_host,
+            smtp_port: row.smtp_port,
+            smtp_sender: row.smtp_sender,
+            smtp_username: row.smtp_username,
+            smtp_password: null,
+            use_tls: row.use_tls,
+            use_ssl: row.use_ssl,
+            is_active: true,
+            notes: row.notes,
+          }),
+        }
+      );
+      setEmailFeedback({ kind: "ok", text: `Activated '${saved.provider_preset}' as the live email dispatcher.` });
+      await loadAdminData();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to activate mailer";
+      setEmailFeedback({ kind: "err", text: msg });
+    }
+  };
+
+  const runEmailTest = async (presetOverride?: string, useSavedOnly = false) => {
     const targetPreset = presetOverride || emailPreset;
     setError("");
     setEmailTestRes(null);
     setTestingEmail(true);
     try {
       const body =
-        presetOverride && presetOverride !== emailPreset
+        useSavedOnly || (presetOverride && presetOverride !== emailPreset)
           ? { test_recipient: emailTestRecipient.trim() || null }
           : {
               smtp_host: emailHost,
@@ -465,7 +533,9 @@ export default function AdminPage() {
       );
       setEmailTestRes(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Email test failed");
+      const msg = err instanceof Error ? err.message : "Email test failed";
+      setEmailFeedback({ kind: "err", text: msg });
+      setError(msg);
     } finally {
       setTestingEmail(false);
     }
@@ -924,10 +994,19 @@ export default function AdminPage() {
                           size="sm"
                           variant="secondary"
                           disabled={testingEmail}
-                          onClick={() => runEmailTest(row.provider_preset)}
+                          onClick={() => runEmailTest(row.provider_preset, true)}
                         >
                           Test Saved
                         </Button>
+                        {!row.is_active && (
+                          <Button
+                            size="sm"
+                            disabled={savingEmail}
+                            onClick={() => activateEmailRow(row)}
+                          >
+                            Activate
+                          </Button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -1088,7 +1167,12 @@ export default function AdminPage() {
             </div>
 
             <div className="flex flex-wrap gap-2 md:col-span-2">
-              <Button type="submit">Save Email Configuration</Button>
+              <Button type="button" disabled={savingEmail || testingEmail} onClick={saveActivateAndTestEmail}>
+                {savingEmail || testingEmail ? "Saving & Testing..." : "Save, Activate & Test"}
+              </Button>
+              <Button type="submit" variant="secondary" disabled={savingEmail}>
+                Save Email Configuration
+              </Button>
               <Button
                 type="button"
                 variant="secondary"
@@ -1099,6 +1183,18 @@ export default function AdminPage() {
               </Button>
             </div>
           </form>
+
+          {emailFeedback && (
+            <div
+              className={`rounded-lg border p-3 text-xs font-medium ${
+                emailFeedback.kind === "ok"
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                  : "border-rose-200 bg-rose-50 text-rose-900"
+              }`}
+            >
+              {emailFeedback.text}
+            </div>
+          )}
 
           {emailTestRes && (
             <div
